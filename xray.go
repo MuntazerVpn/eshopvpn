@@ -99,7 +99,8 @@ type ServiceStatus struct {
 // XrayManager supervises the xray-core child process, coordinates nftables TProxy setup/teardown,
 // and executes Real HTTP 204 tunnel delay checks within strict <64MB RAM limits.
 type XrayManager struct {
-	mu           sync.Mutex
+	opMu         sync.Mutex // Serializes Start / Stop / Restart / Toggle so rapid taps never corrupt state
+	mu           sync.Mutex // Guards fast non-blocking state reads (Status / IsRunning)
 	realPingMu   sync.Mutex
 	cmd          *exec.Cmd
 	doneCh       chan error
@@ -209,6 +210,82 @@ func buildXrayEnv(gogc, gomemlimit string) []string {
 	return out
 }
 
+// isPIDAlive checks whether a Linux process is alive and not in zombie ('Z') state.
+func isPIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if err := syscall.Kill(pid, 0); err != nil {
+		return false
+	}
+	if statBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
+		s := string(statBytes)
+		if idx := strings.LastIndexByte(s, ')'); idx >= 0 && idx+2 < len(s) {
+			stateChar := s[idx+2]
+			if stateChar == 'Z' || stateChar == 'X' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// killOrphanXrayProcesses terminates any untracked xray-core process using confPath.
+func killOrphanXrayProcesses(confPath string, excludePID int) {
+	confPath = strings.TrimSpace(confPath)
+	if confPath == "" {
+		return
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return
+	}
+	selfPID := os.Getpid()
+	var targets []int
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		pid, pErr := strconv.Atoi(ent.Name())
+		if pErr != nil || pid <= 1 || pid == selfPID || pid == excludePID {
+			continue
+		}
+		cmdline, rErr := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		if rErr != nil || len(cmdline) == 0 {
+			continue
+		}
+		cmdStr := strings.ReplaceAll(string(cmdline), "\x00", " ")
+		if strings.Contains(cmdStr, confPath) && strings.Contains(cmdStr, "xray") {
+			targets = append(targets, pid)
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	for _, pid := range targets {
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+	}
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		alive := false
+		for _, pid := range targets {
+			if isPIDAlive(pid) {
+				alive = true
+				break
+			}
+		}
+		if !alive {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	for _, pid := range targets {
+		if isPIDAlive(pid) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
+}
+
 // Status returns a thread-safe snapshot of the xray-core process and TProxy state.
 func (m *XrayManager) Status(binPath string) ServiceStatus {
 	verStr, maj := DetectXrayVersion(binPath)
@@ -222,7 +299,7 @@ func (m *XrayManager) Status(binPath string) ServiceStatus {
 		TProxyActive: m.tproxyActive,
 		LastError:    m.lastErr,
 	}
-	if m.cmd != nil && m.cmd.Process != nil && !m.stopping {
+	if m.cmd != nil && m.cmd.Process != nil && !m.stopping && isPIDAlive(m.cmd.Process.Pid) {
 		st.Running = true
 		st.PID = m.cmd.Process.Pid
 		st.UptimeSec = int64(time.Since(m.startedAt).Seconds())
@@ -237,18 +314,68 @@ func (m *XrayManager) Status(binPath string) ServiceStatus {
 func (m *XrayManager) IsRunning() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.cmd != nil && m.cmd.Process != nil && !m.stopping
+	return m.cmd != nil && m.cmd.Process != nil && !m.stopping && isPIDAlive(m.cmd.Process.Pid)
 }
 
-// Start generates config.json in RAM (/tmp), launches xray-core with GOGC=20 & GOMEMLIMIT=30MiB,
-// verifies startup stability, and applies nftables TProxy rules if enabled.
+// Start serializes lifecycle transitions and launches xray-core + nftables TProxy.
 func (m *XrayManager) Start(d AppData) error {
-	m.mu.Lock()
-	if m.cmd != nil && m.cmd.Process != nil && !m.stopping {
-		m.mu.Unlock()
-		return errors.New("xray-core is already running")
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	return m.startLocked(d)
+}
+
+// Stop serializes lifecycle transitions, tears down TProxy, and terminates xray-core cleanly.
+func (m *XrayManager) Stop() error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	return m.stopLocked(nil)
+}
+
+// StopWithSettings stops xray-core and ensures TProxy cleanup even if settings were not yet cached.
+func (m *XrayManager) StopWithSettings(s AppSettings) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	return m.stopLocked(&s)
+}
+
+// Restart atomically stops any running xray-core instance and starts a fresh one under opMu.
+func (m *XrayManager) Restart(d AppData) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if err := m.stopLocked(&d.Settings); err != nil {
+		return err
 	}
+	return m.startLocked(d)
+}
+
+// Toggle atomically toggles the tunnel state under opMu so rapid taps cannot race.
+func (m *XrayManager) Toggle(d AppData) (string, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.IsRunning() {
+		return "stop", m.stopLocked(&d.Settings)
+	}
+	return "start", m.startLocked(d)
+}
+
+// startLocked generates config.json in RAM (/tmp), launches xray-core with GOGC=20 & GOMEMLIMIT=30MiB,
+// verifies startup stability, and applies nftables TProxy rules if enabled. Caller must hold m.opMu.
+func (m *XrayManager) startLocked(d AppData) error {
+	m.mu.Lock()
+	alreadyRunning := m.cmd != nil && m.cmd.Process != nil && !m.stopping && isPIDAlive(m.cmd.Process.Pid)
+	sameNode := m.activeNodeID == d.ActiveNodeID
 	m.mu.Unlock()
+
+	if alreadyRunning {
+		if sameNode {
+			return nil
+		}
+		if err := m.stopLocked(&d.Settings); err != nil {
+			return err
+		}
+	} else {
+		killOrphanXrayProcesses(d.Settings.XrayConfPath, 0)
+	}
 
 	binPath, err := exec.LookPath(d.Settings.XrayBin)
 	if err != nil {
@@ -327,7 +454,7 @@ func (m *XrayManager) Start(d AppData) error {
 		doneCh <- cmd.Wait()
 	}()
 
-	// Wait briefly (300ms) to catch immediate port-binding or runtime startup failures.
+	// Wait briefly (250ms) to catch immediate port-binding or runtime startup failures.
 	select {
 	case waitErr := <-doneCh:
 		errMsg := "xray-core exited immediately after start"
@@ -337,7 +464,36 @@ func (m *XrayManager) Start(d AppData) error {
 		m.setLastError(errMsg)
 		m.Logf("ERROR: %s", errMsg)
 		return errors.New(errMsg)
-	case <-time.After(300 * time.Millisecond):
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	pid := cmd.Process.Pid
+
+	if d.Settings.EnableTProxy {
+		if tpErr := m.runTProxyScriptWithTimeout(d.Settings, "start", 8*time.Second); tpErr != nil {
+			if os.Geteuid() == 0 {
+				// Running as root on OpenWrt: fail cleanly and stop xray-core so UI immediately displays the TProxy error.
+				_ = syscall.Kill(-pid, syscall.SIGTERM)
+				_ = cmd.Process.Signal(syscall.SIGTERM)
+				select {
+				case <-doneCh:
+				case <-time.After(1500 * time.Millisecond):
+					_ = syscall.Kill(-pid, syscall.SIGKILL)
+					_ = cmd.Process.Kill()
+					<-doneCh
+				}
+				errMsg := fmt.Sprintf("nftables TProxy failed: %v", tpErr)
+				m.setLastError(errMsg)
+				m.Logf("ERROR: %s", errMsg)
+				return errors.New(errMsg)
+			}
+			m.Logf("WARN: TProxy skipped (%v); SOCKS5/HTTP inbounds remain active", tpErr)
+		} else {
+			m.mu.Lock()
+			m.tproxyActive = true
+			m.mu.Unlock()
+			m.Logf("Applied nftables TProxy rules (port %d, mark 0x%x, QUIC UDP/443 blocked)", d.Settings.TProxyPort, d.Settings.FWMark)
+		}
 	}
 
 	m.mu.Lock()
@@ -349,7 +505,6 @@ func (m *XrayManager) Start(d AppData) error {
 	m.activeName = activeNode.Name
 	m.lastErr = ""
 	m.lastSettings = d.Settings
-	pid := cmd.Process.Pid
 	m.mu.Unlock()
 
 	fragNote := ""
@@ -358,17 +513,6 @@ func (m *XrayManager) Start(d AppData) error {
 	}
 	m.Logf("Started xray-core (PID %d, GOMEMLIMIT=30MiB)%s -> [%s] %s (%s:%d)",
 		pid, fragNote, activeNode.Badge, activeNode.Name, activeNode.Address, activeNode.Port)
-
-	if d.Settings.EnableTProxy {
-		if tpErr := m.runTProxyScript(d.Settings, "start"); tpErr != nil {
-			m.Logf("WARN: TProxy script failed (%v); SOCKS5/HTTP inbounds remain active", tpErr)
-		} else {
-			m.mu.Lock()
-			m.tproxyActive = true
-			m.mu.Unlock()
-			m.Logf("Applied nftables TProxy rules (port %d, mark 0x%x)", d.Settings.TProxyPort, d.Settings.FWMark)
-		}
-	}
 
 	go m.watchProcess(cmd, doneCh, d.Settings)
 	return nil
@@ -400,68 +544,112 @@ func (m *XrayManager) watchProcess(cmd *exec.Cmd, doneCh chan error, settings Ap
 	if !wasStopping {
 		m.Logf("WARN: xray-core exited unexpectedly (%v)", waitErr)
 		if wasTProxy {
-			_ = m.runTProxyScript(settings, "stop")
+			_ = m.runTProxyScriptWithTimeout(settings, "stop", 5*time.Second)
 			m.Logf("Removed nftables TProxy rules after unexpected xray exit to preserve LAN internet")
 		}
 	}
 }
 
-// Stop tears down nftables TProxy rules first (zero packet-drop window) and terminates xray-core cleanly.
-func (m *XrayManager) Stop() error {
+// stopLocked tears down nftables TProxy rules with a timeout, terminates xray-core cleanly
+// (SIGTERM -> wait up to 2s -> SIGKILL if still alive), and verifies the process has stopped.
+// Caller must hold m.opMu.
+func (m *XrayManager) stopLocked(fallbackSettings *AppSettings) error {
 	m.mu.Lock()
 	cmd := m.cmd
 	doneCh := m.doneCh
 	wasTProxy := m.tproxyActive
 	settings := m.lastSettings
-	if cmd == nil || cmd.Process == nil {
-		m.tproxyActive = false
-		m.mu.Unlock()
-		if wasTProxy {
-			_ = m.runTProxyScript(settings, "stop")
-		}
-		return nil
+	if settings.TProxyScript == "" && fallbackSettings != nil {
+		settings = *fallbackSettings
 	}
-	m.stopping = true
+	if settings.XrayConfPath == "" && fallbackSettings != nil {
+		settings.XrayConfPath = fallbackSettings.XrayConfPath
+	}
+	var pid int
+	if cmd != nil && cmd.Process != nil {
+		pid = cmd.Process.Pid
+		m.stopping = true
+	}
 	m.tproxyActive = false
-	pid := cmd.Process.Pid
 	m.mu.Unlock()
 
-	if wasTProxy {
-		if err := m.runTProxyScript(settings, "stop"); err != nil {
-			m.Logf("WARN: TProxy stop returned: %v", err)
-		} else {
-			m.Logf("Removed nftables TProxy rules")
+	// 1. Always tear down TProxy rules first (with 5s timeout) so LAN traffic never stalls.
+	if wasTProxy || os.Geteuid() == 0 {
+		if strings.TrimSpace(settings.TProxyScript) != "" {
+			if err := m.runTProxyScriptWithTimeout(settings, "stop", 5*time.Second); err != nil {
+				if wasTProxy {
+					m.Logf("WARN: TProxy stop returned: %v", err)
+				}
+			} else if wasTProxy {
+				m.Logf("Removed nftables TProxy rules")
+			}
 		}
 	}
 
-	_ = cmd.Process.Signal(syscall.SIGTERM)
-	if doneCh != nil {
-		select {
-		case <-doneCh:
-		case <-time.After(3 * time.Second):
-			_ = cmd.Process.Kill()
-			<-doneCh
+	// 2. Terminate tracked xray-core process: SIGTERM -> wait up to 2s -> SIGKILL.
+	if cmd != nil && cmd.Process != nil {
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+
+		if doneCh != nil {
+			select {
+			case <-doneCh:
+			case <-time.After(2 * time.Second):
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				_ = cmd.Process.Kill()
+				select {
+				case <-doneCh:
+				case <-time.After(1 * time.Second):
+				}
+			}
+		} else {
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) && isPIDAlive(pid) {
+				time.Sleep(40 * time.Millisecond)
+			}
+			if isPIDAlive(pid) {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				_ = cmd.Process.Kill()
+			}
 		}
 	}
+
+	// 3. Ensure no orphan xray-core process holding our runtime config remains alive.
+	killOrphanXrayProcesses(settings.XrayConfPath, pid)
+
+	// 4. Verify tracked PID is completely terminated.
+	if pid > 0 && isPIDAlive(pid) {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(deadline) && isPIDAlive(pid) {
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+
+	stillAlive := pid > 0 && isPIDAlive(pid)
 
 	m.mu.Lock()
-	if m.cmd == cmd {
-		m.cmd = nil
-		m.doneCh = nil
+	if !stillAlive {
+		if m.cmd == cmd {
+			m.cmd = nil
+			m.doneCh = nil
+		}
 		m.stopping = false
+		m.tproxyActive = false
+		m.lastErr = ""
+	} else {
+		m.stopping = false
+		m.lastErr = fmt.Sprintf("failed to terminate xray-core PID %d", pid)
 	}
 	m.mu.Unlock()
 
-	m.Logf("Stopped xray-core (PID %d)", pid)
-	return nil
-}
-
-// Restart cleanly stops any running xray-core instance and starts a fresh one with updated AppData.
-func (m *XrayManager) Restart(d AppData) error {
-	if err := m.Stop(); err != nil {
-		return err
+	if stillAlive {
+		return fmt.Errorf("xray-core (PID %d) is still alive after SIGKILL", pid)
 	}
-	return m.Start(d)
+	if pid > 0 {
+		m.Logf("Stopped xray-core (PID %d)", pid)
+	}
+	return nil
 }
 
 func (m *XrayManager) pipeReader(r io.Reader) {
@@ -476,7 +664,7 @@ func (m *XrayManager) pipeReader(r io.Reader) {
 	}
 }
 
-func (m *XrayManager) runTProxyScript(s AppSettings, action string) error {
+func (m *XrayManager) runTProxyScriptWithTimeout(s AppSettings, action string, timeout time.Duration) error {
 	scriptPath := strings.TrimSpace(s.TProxyScript)
 	if scriptPath == "" {
 		return errors.New("tproxy_script path is empty")
@@ -488,8 +676,11 @@ func (m *XrayManager) runTProxyScript(s AppSettings, action string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("root privileges required to manage nftables TProxy")
 	}
+	if timeout <= 0 {
+		timeout = 6 * time.Second
+	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "/bin/sh", scriptPath, action)
@@ -498,6 +689,9 @@ func (m *XrayManager) runTProxyScript(s AppSettings, action string) error {
 		fmt.Sprintf("XRAY_MARK=%d", s.FWMark),
 	)
 	out, err := cmd.CombinedOutput()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("tproxy.sh %s timed out after %s", action, timeout)
+	}
 	if err != nil {
 		return fmt.Errorf("%v (%s)", err, strings.TrimSpace(string(out)))
 	}

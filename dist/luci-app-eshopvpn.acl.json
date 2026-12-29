@@ -1,0 +1,25 @@
+{
+	"luci-app-eshopvpn": {
+		"description": "Grant UCI, service status, active port file, and init control for LuCI eshopvpn",
+		"read": {
+			"file": {
+				"/tmp/eshopvpn.port": [ "read" ],
+				"/etc/init.d/eshopvpn": [ "exec" ]
+			},
+			"ubus": {
+				"file": [ "read", "stat", "exec" ],
+				"service": [ "list" ]
+			},
+			"uci": [ "eshopvpn" ]
+		},
+		"write": {
+			"file": {
+				"/etc/init.d/eshopvpn": [ "exec" ]
+			},
+			"ubus": {
+				"file": [ "exec" ]
+			},
+			"uci": [ "eshopvpn" ]
+		}
+	}
+}

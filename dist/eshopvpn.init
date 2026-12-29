@@ -1,10 +1,11 @@
 #!/bin/sh /etc/rc.common
 # ==============================================================================
-# OpenWrt procd Init Script for eshopvpn
+# OpenWrt procd Init Script for eshopvpn (UCI + LuCI Integrated)
 # Developer: @aass554411 (https://t.me/aass554411)
 # Channel:   https://t.me/eshop_2
 #
 # Install path on OpenWrt: /etc/init.d/eshopvpn
+# UCI Config:              /etc/config/eshopvpn (enabled '0'|'1', port '2017')
 # Extreme Low-RAM Profile (<64MB free RAM):
 #   - eshopvpn Web UI: GOGC=20 GOMEMLIMIT=15MiB
 #   - xray-core child: GOGC=20 GOMEMLIMIT=30MiB (enforced by eshopvpn supervisor)
@@ -19,9 +20,72 @@ DATA_DIR="/etc/eshopvpn"
 DATA_FILE="${DATA_DIR}/data.json"
 TPROXY_SCRIPT="${DATA_DIR}/tproxy.sh"
 RUNTIME_DIR="/tmp/eshopvpn"
+XRAY_CONF="${RUNTIME_DIR}/xray-config.json"
 PORT_FILE="/tmp/eshopvpn.port"
 
+cleanup_runtime() {
+	# 1. Tear down nftables TProxy rules so LAN clients never lose internet
+	if [ -x "$TPROXY_SCRIPT" ]; then
+		"$TPROXY_SCRIPT" stop >/dev/null 2>&1 || true
+	fi
+
+	# 2. Terminate any stray xray-core process using eshopvpn's runtime config
+	for pid_dir in /proc/[0-9]*; do
+		[ -r "${pid_dir}/cmdline" ] || continue
+		pid="${pid_dir#/proc/}"
+		[ "$pid" = "$$" ] && continue
+		cmdline="$(tr '\000' ' ' < "${pid_dir}/cmdline" 2>/dev/null || true)"
+		case "$cmdline" in
+			*xray*"$XRAY_CONF"*)
+				kill -TERM "$pid" 2>/dev/null || true
+				;;
+		esac
+	done
+
+	sleep 1 2>/dev/null || true
+
+	for pid_dir in /proc/[0-9]*; do
+		[ -r "${pid_dir}/cmdline" ] || continue
+		pid="${pid_dir#/proc/}"
+		[ "$pid" = "$$" ] && continue
+		cmdline="$(tr '\000' ' ' < "${pid_dir}/cmdline" 2>/dev/null || true)"
+		case "$cmdline" in
+			*xray*"$XRAY_CONF"*)
+				kill -KILL "$pid" 2>/dev/null || true
+				;;
+		esac
+	done
+
+	# 3. Remove active port file
+	rm -f "$PORT_FILE" 2>/dev/null || true
+}
+
 start_service() {
+	config_load eshopvpn
+
+	local enabled port
+	config_get_bool enabled config enabled 1
+	config_get port config port 2017
+
+	case "$port" in
+		''|*[!0-9]*) port=2017 ;;
+	esac
+	if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+		port=2017
+	fi
+
+	if [ "$enabled" -eq 0 ]; then
+		logger -t eshopvpn "Service disabled via UCI (/etc/config/eshopvpn: option enabled '0'); stopping eshopvpn, xray-core, and TProxy"
+		cleanup_runtime
+		rm -f /etc/rc.d/S*eshopvpn 2>/dev/null || true
+		return 0
+	fi
+
+	# Keep boot symlink enabled when UCI enabled='1'
+	if [ -d /etc/rc.d ] && [ -x /etc/init.d/eshopvpn ] && [ ! -L "/etc/rc.d/S${START}eshopvpn" ]; then
+		ln -sf ../init.d/eshopvpn "/etc/rc.d/S${START}eshopvpn" 2>/dev/null || true
+	fi
+
 	[ -x "$PROG" ] || {
 		logger -t eshopvpn "ERROR: binary $PROG not found or not executable"
 		return 1
@@ -35,7 +99,8 @@ start_service() {
 	procd_set_param command "$PROG" \
 		-data "$DATA_FILE" \
 		-tproxy "$TPROXY_SCRIPT" \
-		-portfile "$PORT_FILE"
+		-portfile "$PORT_FILE" \
+		-listen "0.0.0.0:${port}"
 
 	# Extreme Low-RAM Go GC limits for eshopvpn Web UI (<64MB free RAM routers)
 	# Note: eshopvpn automatically spawns xray-core with GOGC=20 and GOMEMLIMIT=30MiB.
@@ -53,14 +118,14 @@ start_service() {
 }
 
 stop_service() {
-	# Fail-safe: tear down nftables TProxy rules so LAN clients never lose internet
-	if [ -x "$TPROXY_SCRIPT" ]; then
-		"$TPROXY_SCRIPT" stop >/dev/null 2>&1 || true
-	fi
-	rm -f "$PORT_FILE" 2>/dev/null || true
+	cleanup_runtime
 }
 
 reload_service() {
 	stop
 	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger "eshopvpn"
 }

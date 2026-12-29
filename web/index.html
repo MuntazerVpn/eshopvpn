@@ -572,9 +572,25 @@
       border-color: #4ade80;
       color: #052010;
     }
+    .power-fab:disabled,
     .power-fab.busy {
-      opacity: 0.75;
+      opacity: 0.78;
+      cursor: wait;
       pointer-events: none;
+      transform: none;
+    }
+    .btn-spinner {
+      width: 17px;
+      height: 17px;
+      border-radius: 50%;
+      border: 2.4px solid currentColor;
+      border-right-color: transparent;
+      display: inline-block;
+      animation: eshopSpin 0.65s linear infinite;
+      flex-shrink: 0;
+    }
+    @keyframes eshopSpin {
+      to { transform: rotate(360deg); }
     }
 
     /* 3-Tab Bottom Navigation Bar */
@@ -774,7 +790,7 @@
           <span class="status-dot"></span>
           <span id="hdrStatusText">Stopped</span>
         </div>
-        <button class="btn btn-sm" id="btnRefreshState" title="Refresh Status" onclick="loadState(true)">
+        <button class="btn btn-sm" id="btnRefreshState" title="Refresh Status" onclick="fetchStatus(true)">
           &#8635;
         </button>
       </div>
@@ -793,9 +809,13 @@
           <div>
             <span class="card-sub">TUNNEL STATUS</span>
             <div class="hero-state" id="homeStateTitle">Disconnected</div>
-            <div class="hero-meta" id="homeStateMeta">Tap the Power button to start transparent proxy</div>
+            <div class="hero-meta" id="homeStateMeta">Tap Start or the Power button to start transparent proxy</div>
           </div>
           <div class="btn-row">
+            <button class="btn btn-sm btn-primary" id="btnHeroPower" onclick="togglePower()">
+              <span class="btn-spinner hidden" id="heroPowerSpinner" aria-hidden="true"></span>
+              <span id="heroPowerLabel">Start</span>
+            </button>
             <button class="btn btn-sm" id="btnOpenLogs" onclick="openViewerModal('logs')">Logs (50)</button>
             <button class="btn btn-sm" id="btnOpenConfig" onclick="openViewerModal('config')">Config JSON</button>
           </div>
@@ -1051,7 +1071,8 @@
 
   <!-- Floating One-Tap Power Button -->
   <button class="power-fab" id="fabPower" onclick="togglePower()" title="Start or Stop Tunnel">
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+    <span class="btn-spinner hidden" id="fabPowerSpinner" aria-hidden="true"></span>
+    <svg id="fabPowerIcon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
       <line x1="12" y1="2" x2="12" y2="12"/>
     </svg>
@@ -1292,6 +1313,8 @@
     var currentFilter = 'all';
     var editSecurityMode = 'tls';
     var toastTimer = null;
+    var powerBusy = false;
+    var powerBusyLabel = '';
 
     function showToast(msg, isErr) {
       var el = document.getElementById('toast');
@@ -1300,7 +1323,7 @@
       if (toastTimer) clearTimeout(toastTimer);
       toastTimer = setTimeout(function() {
         el.className = 'toast';
-      }, 3200);
+      }, 3600);
     }
 
     function escapeHTML(s) {
@@ -1311,14 +1334,45 @@
         .replace(/"/g, '&quot;');
     }
 
-    async function apiJSON(path, opts) {
-      var res = await fetch(path, opts || {});
-      var data = {};
-      try { data = await res.json(); } catch (_) {}
-      if (!res.ok || data.ok === false) {
-        throw new Error(data.error || ('HTTP ' + res.status));
+    async function apiJSON(path, opts, timeoutMs) {
+      var options = Object.assign({ cache: 'no-store' }, opts || {});
+      options.headers = Object.assign({
+        'Cache-Control': 'no-cache, no-store',
+        'Pragma': 'no-cache'
+      }, options.headers || {});
+
+      var limit = timeoutMs || 10000;
+      var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      var timer = null;
+      if (controller) {
+        options.signal = controller.signal;
+        timer = setTimeout(function() {
+          controller.abort();
+        }, limit);
       }
-      return data;
+
+      var res;
+      try {
+        res = await fetch(path, options);
+      } catch (netErr) {
+        if (netErr && netErr.name === 'AbortError') {
+          throw new Error('Request timed out (' + Math.round(limit / 1000) + 's) — check router connection');
+        }
+        throw new Error('Network error: ' + (netErr && netErr.message ? netErr.message : 'unreachable'));
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+
+      var data = null;
+      try { data = await res.json(); } catch (_) {}
+      if (!res.ok || (data && data.ok === false)) {
+        var errObj = new Error((data && data.error) ? data.error : ('HTTP ' + res.status));
+        if (data && data.status) {
+          errObj.statusPayload = data.status;
+        }
+        throw errObj;
+      }
+      return data || {};
     }
 
     function switchTab(tab) {
@@ -1331,14 +1385,61 @@
       }
     }
 
-    async function loadState(notify) {
+    async function fetchStatus(notify) {
       try {
-        var data = await apiJSON('/api/state');
+        var data = await apiJSON('/api/state?_t=' + Date.now(), {
+          method: 'GET',
+          cache: 'no-store'
+        }, 10000);
         appState = data;
         renderAll();
         if (notify) showToast('Status refreshed');
       } catch (err) {
-        showToast('Failed loading state: ' + err.message, true);
+        renderPowerControls();
+        showToast('Failed loading status: ' + err.message, true);
+      }
+    }
+
+    var loadState = fetchStatus;
+
+    function renderPowerControls() {
+      var running = !!(appState.status && appState.status.running);
+      var fab = document.getElementById('fabPower');
+      var fabIcon = document.getElementById('fabPowerIcon');
+      var fabSpinner = document.getElementById('fabPowerSpinner');
+      var fabLabel = document.getElementById('fabPowerLabel');
+
+      var heroBtn = document.getElementById('btnHeroPower');
+      var heroSpinner = document.getElementById('heroPowerSpinner');
+      var heroLabel = document.getElementById('heroPowerLabel');
+
+      if (powerBusy) {
+        fab.disabled = true;
+        fab.classList.add('busy');
+        fabIcon.classList.add('hidden');
+        fabSpinner.classList.remove('hidden');
+        fabLabel.textContent = powerBusyLabel || 'Working...';
+
+        if (heroBtn) {
+          heroBtn.disabled = true;
+          heroSpinner.classList.remove('hidden');
+          heroLabel.textContent = powerBusyLabel || 'Working...';
+        }
+        return;
+      }
+
+      fab.disabled = false;
+      fab.classList.remove('busy');
+      fab.classList.toggle('running', running);
+      fabIcon.classList.remove('hidden');
+      fabSpinner.classList.add('hidden');
+      fabLabel.textContent = running ? 'STOP' : 'START';
+
+      if (heroBtn) {
+        heroBtn.disabled = false;
+        heroSpinner.classList.add('hidden');
+        heroBtn.className = running ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-primary';
+        heroLabel.textContent = running ? 'Stop' : 'Start';
       }
     }
 
@@ -1378,18 +1479,20 @@
       // Top Header & Floating Power Button
       var chip = document.getElementById('hdrStatusChip');
       chip.className = 'status-chip' + (running ? ' online' : '');
-      document.getElementById('hdrStatusText').textContent = running ? 'Connected' : 'Stopped';
+      document.getElementById('hdrStatusText').textContent = powerBusy
+        ? powerBusyLabel
+        : (running ? 'Connected' : 'Stopped');
       document.getElementById('hdrVersion').textContent =
         'Xray ' + (st.xray_version || 'not found') + ' · UI :' + (appState.active_port || 2017);
 
-      var fab = document.getElementById('fabPower');
-      fab.classList.toggle('running', running);
-      document.getElementById('fabPowerLabel').textContent = running ? 'STOP' : 'START';
+      renderPowerControls();
 
       // Home Hero
       var stateTitle = document.getElementById('homeStateTitle');
-      stateTitle.textContent = running ? 'Connected & Routing' : 'Disconnected';
-      stateTitle.className = 'hero-state' + (running ? ' running' : '');
+      stateTitle.textContent = powerBusy
+        ? powerBusyLabel
+        : (running ? 'Connected & Routing' : 'Disconnected');
+      stateTitle.className = 'hero-state' + ((!powerBusy && running) ? ' running' : '');
 
       var metaText = running
         ? ('PID ' + st.pid + (st.tproxy_active ? ' · LAN TProxy Active' : ' · Local Proxy Mode'))
@@ -1548,23 +1651,44 @@
     // ==================== POWER & ACTIONS ====================
 
     async function togglePower() {
-      var fab = document.getElementById('fabPower');
-      fab.classList.add('busy');
-      var running = !!(appState.status && appState.status.running);
-      var action = running ? 'stop' : 'start';
+      if (powerBusy) return;
+      var wasRunning = !!(appState.status && appState.status.running);
+      var endpoint = wasRunning ? '/api/stop' : '/api/start';
+
+      powerBusy = true;
+      powerBusyLabel = wasRunning ? 'Stopping...' : 'Starting...';
+      renderAll();
+
+      var actionErr = null;
       try {
-        await apiJSON('/api/service', {
+        var res = await apiJSON(endpoint + '?_t=' + Date.now(), {
           method: 'POST',
+          cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: action })
-        });
-        await loadState(false);
-        showToast(action === 'start' ? 'eshopvpn tunnel started' : 'Tunnel stopped');
+          body: '{}'
+        }, 10000);
+        if (res && res.status) {
+          appState.status = res.status;
+        }
       } catch (err) {
-        await loadState(false);
-        showToast(err.message, true);
-      } finally {
-        fab.classList.remove('busy');
+        actionErr = err;
+        if (err && err.statusPayload) {
+          appState.status = err.statusPayload;
+        }
+      }
+
+      try {
+        await fetchStatus(false);
+      } catch (_) {}
+
+      powerBusy = false;
+      powerBusyLabel = '';
+      renderAll();
+
+      if (actionErr) {
+        showToast((wasRunning ? 'Stop failed: ' : 'Start failed: ') + actionErr.message, true);
+      } else {
+        showToast(wasRunning ? 'Tunnel stopped' : 'eshopvpn tunnel started');
       }
     }
 
@@ -1583,10 +1707,10 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ input: val, name: nameEl.value.trim() })
-        });
+        }, 25000);
         inputEl.value = '';
         nameEl.value = '';
-        await loadState(false);
+        await fetchStatus(false);
         showToast('Imported ' + res.added + ' server(s)');
       } catch (err) {
         showToast(err.message, true);
@@ -1601,14 +1725,15 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id: id })
-        });
-        await loadState(false);
+        }, 12000);
+        await fetchStatus(false);
         if (res.restart_error) {
           showToast('Selected, but restart failed: ' + res.restart_error, true);
         } else {
           showToast('Active server updated');
         }
       } catch (err) {
+        await fetchStatus(false);
         showToast(err.message, true);
       }
     }
@@ -1620,9 +1745,9 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id: id })
-        });
+        }, 10000);
         var ms = res.results ? res.results[id] : -1;
-        await loadState(false);
+        await fetchStatus(false);
         showToast(ms > 0 ? ('TCP Ping: ' + ms + ' ms') : 'TCP Ping timed out', ms <= 0);
       } catch (err) {
         showToast(err.message, true);
@@ -1641,8 +1766,8 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
-        });
-        await loadState(false);
+        }, 25000);
+        await fetchStatus(false);
         showToast('TCP Ping completed');
       } catch (err) {
         showToast(err.message, true);
@@ -1657,22 +1782,28 @@
         btn.disabled = true;
         btn.textContent = 'Testing...';
       }
+      var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      var timer = controller ? setTimeout(function() { controller.abort(); }, 18000) : null;
       try {
-        var res = await fetch('/api/nodes/realping', {
+        var res = await fetch('/api/nodes/realping?_t=' + Date.now(), {
           method: 'POST',
+          cache: 'no-store',
+          signal: controller ? controller.signal : undefined,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id: id })
         });
         var data = await res.json();
-        await loadState(false);
+        await fetchStatus(false);
         if (data.ok && data.ms > 0) {
           showToast('Real HTTP 204 Delay: ' + data.ms + ' ms');
         } else {
           showToast('Real HTTP 204 Failed: ' + (data.error || 'Unreachable'), true);
         }
       } catch (err) {
-        showToast('Real delay test error: ' + err.message, true);
+        var msg = (err && err.name === 'AbortError') ? 'Timed out (18s)' : err.message;
+        showToast('Real delay test error: ' + msg, true);
       } finally {
+        if (timer) clearTimeout(timer);
         if (btn) {
           btn.disabled = false;
           btn.textContent = origText;
@@ -1683,7 +1814,7 @@
     async function deleteNode(id) {
       try {
         await apiJSON('/api/nodes?id=' + encodeURIComponent(id), { method: 'DELETE' });
-        await loadState(false);
+        await fetchStatus(false);
         showToast('Server deleted');
       } catch (err) {
         showToast(err.message, true);
@@ -1698,8 +1829,8 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id: id || '' })
-        });
-        await loadState(false);
+        }, 45000);
+        await fetchStatus(false);
         showToast('Updated ' + res.updated + ' subscription(s)');
       } catch (err) {
         showToast(err.message, true);
@@ -1712,7 +1843,7 @@
       try {
         await apiJSON('/api/subscriptions?id=' + encodeURIComponent(id), { method: 'DELETE' });
         currentFilter = 'all';
-        await loadState(false);
+        await fetchStatus(false);
         showToast('Subscription removed');
       } catch (err) {
         showToast(err.message, true);
@@ -1992,7 +2123,7 @@
           '<button class="btn btn-sm" onclick="openViewerModal(\'logs\')">Refresh</button>' +
           '<button class="btn btn-sm btn-danger" onclick="clearLogs()">Clear</button>';
         try {
-          var res = await apiJSON('/api/logs');
+          var res = await apiJSON('/api/logs?_t=' + Date.now());
           var lines = res.lines || [];
           box.textContent = lines.length ? lines.join('\n') : '(No log lines recorded yet)';
         } catch (err) {
@@ -2002,7 +2133,7 @@
         titleEl.textContent = 'Generated Xray config.json';
         actionsEl.innerHTML = '<button class="btn btn-sm btn-primary" onclick="copyViewerText()">Copy JSON</button>';
         try {
-          var cRes = await apiJSON('/api/config/preview');
+          var cRes = await apiJSON('/api/config/preview?_t=' + Date.now());
           box.textContent = cRes.config || '';
         } catch (err) {
           box.textContent = 'Cannot generate config preview: ' + err.message;
@@ -2032,8 +2163,15 @@
       document.getElementById('viewerModal').classList.remove('open');
     }
 
+    // Refresh state on-demand when browser tab becomes visible (zero idle background polling)
+    document.addEventListener('visibilitychange', function() {
+      if (!document.hidden && !powerBusy) {
+        fetchStatus(false);
+      }
+    });
+
     // Initial on-demand fetch (no background setInterval polling)
-    loadState(false);
+    fetchStatus(false);
   </script>
 </body>
 </html>

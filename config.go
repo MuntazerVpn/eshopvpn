@@ -31,7 +31,6 @@ var privateIPCIDRs = []string{
 	"203.0.113.0/24",
 	"224.0.0.0/4",
 	"240.0.0.0/4",
-	"255.255.255.255/32",
 	"::1/128",
 	"fc00::/7",
 	"fe80::/10",
@@ -327,6 +326,7 @@ type XrayFullConfig struct {
 }
 
 type XrayLogConfig struct {
+	Access   string `json:"access"`
 	Loglevel string `json:"loglevel"`
 }
 
@@ -406,7 +406,7 @@ func GenerateXrayConfig(d AppData, xrayMajorVersion int) ([]byte, *Node, error) 
 
 	sniff := &XraySniffing{
 		Enabled:      true,
-		DestOverride: []string{"http", "tls", "quic"},
+		DestOverride: []string{"http", "tls"},
 		RouteOnly:    true,
 	}
 
@@ -536,7 +536,10 @@ func GenerateXrayConfig(d AppData, xrayMajorVersion int) ([]byte, *Node, error) 
 	})
 
 	cfg := XrayFullConfig{
-		Log:       XrayLogConfig{Loglevel: s.LogLevel},
+		Log: XrayLogConfig{
+			Access:   "none",
+			Loglevel: s.LogLevel,
+		},
 		Inbounds:  inbounds,
 		Outbounds: outbounds,
 		Routing: XrayRoutingConfig{
@@ -565,7 +568,10 @@ func GenerateEphemeralTestConfig(s AppSettings, target Node, localHTTPPort int, 
 	}
 
 	cfg := XrayFullConfig{
-		Log: XrayLogConfig{Loglevel: "none"},
+		Log: XrayLogConfig{
+			Access:   "none",
+			Loglevel: "none",
+		},
 		Inbounds: []XrayInbound{{
 			Tag:      "test-http",
 			Listen:   "127.0.0.1",

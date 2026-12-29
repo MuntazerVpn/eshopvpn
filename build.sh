@@ -57,19 +57,41 @@ if [ "${UPX:-0}" = "1" ] && command -v upx >/dev/null 2>&1; then
 	upx --best --lzma "${OUT_DIR}"/eshopvpn-linux-*
 fi
 
-# Bundle deployment scripts alongside the binaries for universal install.sh
+# Bundle deployment scripts, UCI config, and LuCI integration files for universal install.sh
 cp scripts/tproxy.sh "${OUT_DIR}/tproxy.sh"
 cp scripts/eshopvpn.init "${OUT_DIR}/eshopvpn.init"
+cp luci/eshopvpn.uci "${OUT_DIR}/eshopvpn.uci"
+cp luci/luci-app-eshopvpn.menu.json "${OUT_DIR}/luci-app-eshopvpn.menu.json"
+cp luci/luci-app-eshopvpn.acl.json "${OUT_DIR}/luci-app-eshopvpn.acl.json"
+cp luci/luci-eshopvpn-view.js "${OUT_DIR}/luci-eshopvpn-view.js"
 [ -f install.sh ] && cp install.sh "${OUT_DIR}/install.sh"
+
 chmod +x "${OUT_DIR}/tproxy.sh" "${OUT_DIR}/eshopvpn.init"
 [ -f "${OUT_DIR}/install.sh" ] && chmod +x "${OUT_DIR}/install.sh"
 
 (
 	cd "$OUT_DIR"
 	if command -v sha256sum >/dev/null 2>&1; then
-		sha256sum eshopvpn-linux-* tproxy.sh eshopvpn.init > SHA256SUMS
+		sha256sum \
+			eshopvpn-linux-* \
+			tproxy.sh \
+			eshopvpn.init \
+			eshopvpn.uci \
+			luci-app-eshopvpn.menu.json \
+			luci-app-eshopvpn.acl.json \
+			luci-eshopvpn-view.js \
+			install.sh > SHA256SUMS
 	fi
-	tar -czf eshopvpn-openwrt-bundle.tar.gz eshopvpn-linux-* tproxy.sh eshopvpn.init install.sh SHA256SUMS 2>/dev/null || true
+	tar -czf eshopvpn-openwrt-bundle.tar.gz \
+		eshopvpn-linux-* \
+		tproxy.sh \
+		eshopvpn.init \
+		eshopvpn.uci \
+		luci-app-eshopvpn.menu.json \
+		luci-app-eshopvpn.acl.json \
+		luci-eshopvpn-view.js \
+		install.sh \
+		SHA256SUMS
 )
 
 echo "============================================================"

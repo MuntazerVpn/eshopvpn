@@ -1,32 +1,37 @@
 # eshopvpn
 
-**Lightweight, High-Speed OpenWrt (`22.03+` / `fw4` / `nftables` TProxy) Web Manager for `xray-core` — Written in Go.**
+**Lightweight, High-Speed OpenWrt (`22.03+` / `23.05` / `24.10` / `25.x` / `fw4` / `nftables` TProxy) Web & LuCI Manager for `xray-core` — Written in Go.**
 
 - **Developer:** [@aass554411](https://t.me/aass554411)
 - **Telegram Channel:** [https://t.me/eshop_2](https://t.me/eshop_2)
 
 ---
 
-## Features
+## Key Features
 
 - **Single Static Binary (`embed.FS`):** Zero external runtime dependencies (no Node.js, Python, or SQLite).
-- **Extreme Low-RAM Profile (`<64 MB` Free RAM):**
+- **Full OpenWrt LuCI Integration (`Services -> eshopvpn`):**
+  - Live **`eshopvpn RUNNING`** / **`eshopvpn NOT RUNNING`** status banner.
+  - UCI **Enable** checkbox (`/etc/config/eshopvpn`) to completely turn `eshopvpn`, `xray-core`, boot startup, and `nftables` rules On or Off via **Save & Apply**.
+  - Configurable **Listening Port** (default `2017`, auto-fallbacks if busy and shows active port from `/tmp/eshopvpn.port`).
+  - One-click **"Open eshopvpn Web Panel"** button (`http://<router-ip>:<active-port>`).
+- **100% Plug-and-Play Installer (`opkg` & OpenWrt 25.x `apk`):**
+  - Automatically detects `apk` (OpenWrt 25.12+ / Snapshot) or `opkg` (OpenWrt 22.03–24.10), installs `xray-core kmod-nft-tproxy kmod-nft-socket ip-full ca-bundle`, and loads kernel modules cleanly.
+  - Best-effort **TCP BBR** (`fq_codel` + `bbr`) and multi-core **Packet Steering** activation without dropping active SSH sessions.
+- **Extreme Low-RAM & Low-CPU Profile (`<64 MB` Free RAM):**
   - Enforces `GOGC=20` / `GOMEMLIMIT=15MiB` for `eshopvpn` and `GOGC=20` / `GOMEMLIMIT=30MiB` for `xray-core`.
+  - Disables Xray per-connection access logging (`"access": "none"`, `"loglevel": "warning"`).
   - Zero `geosite.dat` or `geoip.dat` loaded into RAM by default (uses inline RFC1918/CGNAT/ULA CIDR LAN bypass).
-  - Fixed 50-line circular RAM log buffer with on-demand HTTP fetch (zero WebSockets or idle background polling).
-- **Maximum Speed & Lowest Ping:**
+- **Maximum Speed, Video Streaming & Lowest Ping:**
   - Native kernel `nftables` TProxy (`table inet eshopvpn`) for LAN TCP & UDP (no TUN user-space copy overhead).
-  - `domainStrategy: "AsIs"`, `tcpNoDelay: true`, `tcpKeepAliveIdle: 300`, `routeOnly: true` sniffing, and `xtls-rprx-vision` zero-copy flow.
+  - Blocks QUIC / HTTP3 (`udp dport 443 drop`) in `prerouting` so YouTube, TikTok, and Instagram lock onto stable TCP 443 without stalling.
+  - `domainStrategy: "AsIs"`, `tcpNoDelay: true`, `tcpKeepAliveIdle: 300`, optimized `["http", "tls"]` `routeOnly: true` sniffing, and `xtls-rprx-vision` zero-copy flow.
 - **CDN / Bug-Host & ISP DPI Bypass:**
   - **TLS Fragment** toggle (`tlshello`, length `10-20`, interval `10-20`) chained cleanly with `SO_MARK` loop protection.
   - **Real HTTP 204 Delay Test** (`http://cp.cloudflare.com/generate_204` through `xray-core`) alongside **TCP Ping**.
-  - Full `ws` and `httpupgrade` support over both plain HTTP (port `80`) and TLS (port `443`) with custom Clean IP / Bug Host, `Host`, and `SNI`.
+  - Full `ws` and `httpupgrade` support over plain HTTP (port `80`) and TLS (port `443`) with custom Clean IP / Bug Host, `Host`, and `SNI`.
 - **Universal Protocol & Subscription Parser:**
   - `vless://` (Vision & XTLS-Reality), `vmess://`, `trojan://`, `ss://` (Legacy, SIP002, **Shadowsocks-2022**, SIP008 JSON), `wireguard://`, `socks://`, and `http(s)://`.
-- **Mobile-First 3-Tab Web UI:**
-  - `Home`, `Configs`, and `Settings` tabs + floating one-tap **START / STOP** Power button and Simplified 3-Card Server Editor.
-- **Automatic Port Fallback:**
-  - Binds `:2017` by default; automatically scans `2018`–`2099` (or OS free port) if busy and writes the active port to `/tmp/eshopvpn.port`.
 
 ---
 
@@ -38,7 +43,7 @@ SSH into your OpenWrt router as `root` and run:
 wget -qO /tmp/install.sh https://raw.githubusercontent.com/MuntazerVpn/eshopvpn/main/install.sh && sh /tmp/install.sh
 ```
 
-*(Supports `arm64` / `aarch64`, `armv7`, `mipsle` softfloat, `mips` softfloat, and `amd64` / `x86_64` automatically.)*
+*(Supports `arm64` / `aarch64`, `armv7`, `mipsle` softfloat, `mips` softfloat, and `amd64` / `x86_64` on both `opkg` and OpenWrt 25 `apk` automatically.)*
 
 ### Offline Installation (Release Bundle)
 
@@ -59,7 +64,7 @@ chmod +x build.sh
 ./build.sh
 ```
 
-Static binaries (`CGO_ENABLED=0`, `-ldflags="-s -w"`) are emitted to `dist/`:
+Static binaries (`CGO_ENABLED=0`, `-ldflags="-s -w"`) and LuCI/UCI deployment assets are emitted to `dist/`:
 - `dist/eshopvpn-linux-arm64`
 - `dist/eshopvpn-linux-armv7`
 - `dist/eshopvpn-linux-mipsle`
@@ -68,11 +73,15 @@ Static binaries (`CGO_ENABLED=0`, `-ldflags="-s -w"`) are emitted to `dist/`:
 
 ---
 
-## Service Management on OpenWrt
+## Service & UCI Management on OpenWrt
 
 ```sh
-/etc/init.d/eshopvpn status
+# Control via LuCI: Services -> eshopvpn
+# Or via UCI / procd CLI:
+uci set eshopvpn.config.enabled='1'
+uci set eshopvpn.config.port='2017'
+uci commit eshopvpn
 /etc/init.d/eshopvpn restart
-/etc/init.d/eshopvpn stop
+
 cat /tmp/eshopvpn.port
 ```

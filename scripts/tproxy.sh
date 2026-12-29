@@ -1,12 +1,13 @@
 #!/bin/sh
 # ==============================================================================
-# eshopvpn Native nftables Transparent Proxy Script (OpenWrt 22.03+ / fw4)
+# eshopvpn Native nftables Transparent Proxy Script (OpenWrt 22.03+ / 25.x / fw4)
 # Developer: @aass554411 (https://t.me/aass554411)
 # Channel:   https://t.me/eshop_2
 #
 # Zero-copy kernel TProxy (no TUN user-space packet copy overhead).
 # Required OpenWrt packages:
-#   opkg update && opkg install xray-core kmod-nft-tproxy kmod-nft-socket ip-full ca-bundle
+#   opkg: opkg update && opkg install xray-core kmod-nft-tproxy kmod-nft-socket ip-full ca-bundle
+#   apk : apk update  && apk add xray-core kmod-nft-tproxy kmod-nft-socket ip-full ca-bundle
 # ==============================================================================
 
 set -u
@@ -24,6 +25,18 @@ PROXY_ROUTER_SELF="${PROXY_ROUTER_SELF:-0}"
 
 NFT_TABLE="eshopvpn"
 
+load_kmods() {
+	if command -v kmodloader >/dev/null 2>&1; then
+		if [ ! -d /sys/module/nft_tproxy ] || [ ! -d /sys/module/nft_socket ]; then
+			kmodloader >/dev/null 2>&1 || true
+		fi
+	fi
+	if command -v modprobe >/dev/null 2>&1; then
+		modprobe nft_tproxy >/dev/null 2>&1 || true
+		modprobe nft_socket >/dev/null 2>&1 || true
+	fi
+}
+
 check_deps() {
 	for bin in nft ip; do
 		if ! command -v "$bin" >/dev/null 2>&1; then
@@ -31,18 +44,17 @@ check_deps() {
 			exit 1
 		fi
 	done
-	if command -v modprobe >/dev/null 2>&1; then
-		modprobe nft_tproxy 2>/dev/null || true
-		modprobe nft_socket 2>/dev/null || true
-	fi
+	load_kmods
 }
 
 cleanup_rules() {
 	# 1. Delete isolated nftables table (leaves OpenWrt fw4 table untouched)
-	nft list table inet "$NFT_TABLE" >/dev/null 2>&1 && nft delete table inet "$NFT_TABLE"
+	if nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
+		nft delete table inet "$NFT_TABLE" >/dev/null 2>&1 || true
+	fi
 
 	# 2. Clean IPv4 policy routing rule & local delivery route
-	while ip -4 rule show | grep -q "lookup $ROUTE_TABLE"; do
+	while ip -4 rule show 2>/dev/null | grep -q "lookup $ROUTE_TABLE"; do
 		ip -4 rule del fwmark "$FWMARK" table "$ROUTE_TABLE" 2>/dev/null || break
 	done
 	ip -4 route flush table "$ROUTE_TABLE" 2>/dev/null || true
@@ -59,14 +71,26 @@ start_tproxy() {
 	cleanup_rules
 
 	# 1. Policy routing so packets marked with FWMARK deliver locally to Xray dokodemo-door
-	ip -4 rule add fwmark "$FWMARK" table "$ROUTE_TABLE"
-	ip -4 route add local 0.0.0.0/0 dev lo table "$ROUTE_TABLE"
+	if ! ip -4 rule add fwmark "$FWMARK" table "$ROUTE_TABLE"; then
+		echo "[eshopvpn-tproxy] ERROR: 'ip -4 rule add' failed (is ip-full installed?)" >&2
+		cleanup_rules
+		exit 1
+	fi
+	if ! ip -4 route add local 0.0.0.0/0 dev lo table "$ROUTE_TABLE"; then
+		echo "[eshopvpn-tproxy] ERROR: 'ip -4 route add local' failed" >&2
+		cleanup_rules
+		exit 1
+	fi
 
 	IPV6_PREROUTING_RULE=""
 	IPV6_OUTPUT_RULE=""
 	if [ "$ENABLE_IPV6" = "1" ]; then
-		ip -6 rule add fwmark "$FWMARK" table "$ROUTE_TABLE"
-		ip -6 route add local ::/0 dev lo table "$ROUTE_TABLE"
+		if ! ip -6 rule add fwmark "$FWMARK" table "$ROUTE_TABLE" || \
+		   ! ip -6 route add local ::/0 dev lo table "$ROUTE_TABLE"; then
+			echo "[eshopvpn-tproxy] ERROR: IPv6 policy routing setup failed" >&2
+			cleanup_rules
+			exit 1
+		fi
 		IPV6_PREROUTING_RULE="meta nfproto ipv6 meta l4proto { tcp, udp } tproxy ip6 to [::1]:$TPROXY_PORT meta mark set $FWMARK accept"
 		IPV6_OUTPUT_RULE="meta nfproto ipv6 meta l4proto { tcp, udp } meta mark set $FWMARK"
 	fi
@@ -88,7 +112,9 @@ start_tproxy() {
 	fi
 
 	# 2. Load atomic nftables TProxy ruleset in isolated `table inet eshopvpn`
-	nft -f - <<EOF
+	# Note: 240.0.0.0/4 covers 240.0.0.0 - 255.255.255.255 (including 255.255.255.255/32),
+	# avoiding nftables interval overlap errors across all kernel/nft versions.
+	if ! nft -f - <<EOF
 table inet $NFT_TABLE {
 	set reserved_v4 {
 		type ipv4_addr
@@ -107,8 +133,7 @@ table inet $NFT_TABLE {
 			198.51.100.0/24,
 			203.0.113.0/24,
 			224.0.0.0/4,
-			240.0.0.0/4,
-			255.255.255.255/32
+			240.0.0.0/4
 		}
 	}
 
@@ -133,23 +158,37 @@ table inet $NFT_TABLE {
 		# 2. Bypass router-originated traffic on loopback
 		iifname "lo" return
 
-		# 3. Fast-path established transparent sockets already bound by Xray
+		# 3. Block QUIC / HTTP3 (UDP 443) so YouTube, TikTok & Instagram use stable TCP 443 without stalling
+		udp dport 443 drop
+
+		# 4. Fast-path established transparent sockets already bound by Xray
 		meta l4proto { tcp, udp } socket transparent 1 meta mark set $FWMARK accept
 
-		# 4. Bypass all router-owned local IPs (LuCI, SSH, dnsmasq :53, DHCP, eshopvpn :2017, WAN IP)
+		# 5. Bypass all router-owned local IPs (LuCI, SSH, dnsmasq :53, DHCP, eshopvpn :2017, WAN IP)
 		fib daddr type { local, broadcast, multicast, anycast } return
 
-		# 5. Bypass private LAN, CGNAT, loopback, link-local, and multicast subnets
+		# 6. Bypass private LAN, CGNAT, loopback, link-local, and multicast/reserved subnets
 		ip daddr @reserved_v4 return
 		ip6 daddr @reserved_v6 return
 
-		# 6. Zero-copy TProxy redirect for LAN TCP & UDP (including external UDP DNS & QUIC)
+		# 7. Zero-copy TProxy redirect for LAN TCP & UDP (including external UDP DNS)
 		meta nfproto ipv4 meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:$TPROXY_PORT meta mark set $FWMARK accept
 		$IPV6_PREROUTING_RULE
 	}
 	$OUTPUT_CHAIN
 }
 EOF
+	then
+		echo "[eshopvpn-tproxy] ERROR: nftables failed to load TProxy ruleset (ensure kmod-nft-tproxy and kmod-nft-socket are installed)" >&2
+		cleanup_rules
+		exit 1
+	fi
+
+	if ! nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
+		echo "[eshopvpn-tproxy] ERROR: nftables table '$NFT_TABLE' not present after load" >&2
+		cleanup_rules
+		exit 1
+	fi
 
 	echo "[eshopvpn-tproxy] ACTIVE (port=$TPROXY_PORT, xray_mark=$XRAY_MARK, fwmark=$FWMARK, table=$ROUTE_TABLE)"
 }

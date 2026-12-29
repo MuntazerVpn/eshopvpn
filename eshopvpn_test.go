@@ -120,12 +120,21 @@ func TestLowRAMSpeedAndTLSFragmentConfig(t *testing.T) {
 		t.Fatalf("unmarshal generated config: %v", err)
 	}
 
-	// Requirement 4: domainStrategy "AsIs", sniffing routeOnly: true, tcpNoDelay: true, tcpKeepAliveIdle: 300
+	// Requirement 5: log.access = "none", log.loglevel = "warning"
+	if parsed.Log.Access != "none" || parsed.Log.Loglevel != "warning" {
+		t.Fatalf("expected log={access:none, loglevel:warning}, got %+v", parsed.Log)
+	}
+
+	// Requirement 4 & 5: domainStrategy "AsIs", sniffing destOverride=["http","tls"] & routeOnly=true
 	if parsed.Routing.DomainStrategy != "AsIs" {
 		t.Fatalf("expected routing.domainStrategy=AsIs, got %q", parsed.Routing.DomainStrategy)
 	}
 	if len(parsed.Inbounds) == 0 || parsed.Inbounds[0].Sniffing == nil || !parsed.Inbounds[0].Sniffing.RouteOnly {
 		t.Fatalf("expected dokodemo-door tproxy-in sniffing routeOnly=true")
+	}
+	gotDest := strings.Join(parsed.Inbounds[0].Sniffing.DestOverride, ",")
+	if gotDest != "http,tls" {
+		t.Fatalf("expected tproxy-in sniffing destOverride=http,tls, got %q", gotDest)
 	}
 
 	var proxyOut, fragOut *XrayOutbound
@@ -362,6 +371,12 @@ func TestRingBufferAndEmbeddedUICredits(t *testing.T) {
 		"https://t.me/aass554411",
 		"@aass554411",
 		"https://t.me/eshop_2",
+		"Starting...",
+		"Stopping...",
+		"fetchStatus",
+		"/api/start",
+		"/api/stop",
+		"AbortController",
 	} {
 		if !strings.Contains(html, required) {
 			t.Fatalf("embedded Web UI missing %q", required)
@@ -369,5 +384,194 @@ func TestRingBufferAndEmbeddedUICredits(t *testing.T) {
 	}
 	if strings.Contains(html, "setInterval(") || strings.Contains(html, "new WebSocket") {
 		t.Fatalf("embedded Web UI must not contain background setInterval polling or WebSocket log streaming")
+	}
+}
+
+func TestStartStopLifecycleAndConcurrency(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Create a mock xray binary supporting `version`, `run -test -c`, and `run -c`
+	mockXray := filepath.Join(tmpDir, "mock-xray")
+	mockScript := `#!/bin/sh
+if [ "${1:-}" = "version" ]; then
+	echo "Xray 25.1.30 (Xray, Penetrates Everything.)"
+	exit 0
+fi
+if [ "${1:-}" = "run" ] && [ "${2:-}" = "-test" ]; then
+	exit 0
+fi
+trap 'exit 0' TERM INT
+while :; do
+	sleep 1
+done
+`
+	if err := os.WriteFile(mockXray, []byte(mockScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := LoadDataStore(filepath.Join(tmpDir, "data.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := ParseLink("vless://b831381d-6324-4d53-ad4f-8cda48b30811@104.16.1.1:443?type=ws&security=tls&sni=example.com#Node1", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Update(true, func(d *AppData) error {
+		d.Settings.XrayBin = mockXray
+		d.Settings.XrayConfPath = filepath.Join(tmpDir, "xray-config.json")
+		d.Settings.EnableTProxy = false
+		d.Nodes = []Node{*node}
+		d.ActiveNodeID = node.ID
+		return nil
+	})
+
+	srv := &AppServer{store: store, xray: NewXrayManager(), activePort: 2017}
+	ts := httptest.NewServer(srv.buildRoutes())
+	defer ts.Close()
+	defer srv.xray.Stop()
+
+	// 1. Start via POST /api/start and verify immediate status response
+	startResp, err := http.Post(ts.URL+"/api/start", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(startResp.Header.Get("Cache-Control"), "no-store") {
+		t.Fatalf("expected Cache-Control: no-store, got %q", startResp.Header.Get("Cache-Control"))
+	}
+	var startBody struct {
+		OK     bool          `json:"ok"`
+		Status ServiceStatus `json:"status"`
+	}
+	_ = json.NewDecoder(startResp.Body).Decode(&startBody)
+	_ = startResp.Body.Close()
+	if !startBody.OK || !startBody.Status.Running || startBody.Status.PID <= 0 {
+		t.Fatalf("expected running status after /api/start, got %+v", startBody)
+	}
+	startedPID := startBody.Status.PID
+
+	// 2. Rapid concurrent taps on /api/start, /api/stop, and /api/status must not race or corrupt state
+	done := make(chan struct{}, 6)
+	for i := 0; i < 6; i++ {
+		idx := i
+		go func() {
+			defer func() { done <- struct{}{} }()
+			ep := "/api/start"
+			if idx%2 == 1 {
+				ep = "/api/stop"
+			}
+			r, rErr := http.Post(ts.URL+ep, "application/json", strings.NewReader("{}"))
+			if rErr == nil {
+				_, _ = io.Copy(io.Discard, r.Body)
+				_ = r.Body.Close()
+			}
+		}()
+	}
+	for i := 0; i < 6; i++ {
+		<-done
+	}
+
+	// 3. Final Stop via POST /api/stop must guarantee process termination and running=false immediately
+	stopResp, err := http.Post(ts.URL+"/api/stop", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stopBody struct {
+		OK     bool          `json:"ok"`
+		Status ServiceStatus `json:"status"`
+	}
+	_ = json.NewDecoder(stopResp.Body).Decode(&stopBody)
+	_ = stopResp.Body.Close()
+	if !stopBody.OK || stopBody.Status.Running {
+		t.Fatalf("expected stopped status after /api/stop, got %+v", stopBody)
+	}
+	if isPIDAlive(startedPID) {
+		t.Fatalf("expected initial xray PID %d to be terminated", startedPID)
+	}
+}
+
+func TestTProxyLuCIAndInstallerAssets(t *testing.T) {
+	// 1. Validate tproxy.sh interval fix & QUIC UDP/443 drop
+	tpBytes, err := os.ReadFile("scripts/tproxy.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := string(tpBytes)
+	// Ensure 255.255.255.255/32 is not inside set elements (comments mentioning it are fine, check element line)
+	for _, line := range strings.Split(tp, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.Contains(trimmed, "255.255.255.255/32") {
+			t.Fatalf("scripts/tproxy.sh must not contain 255.255.255.255/32 in nftables ruleset: %s", trimmed)
+		}
+	}
+	for _, mustContain := range []string{
+		"udp dport 443 drop",
+		"modprobe nft_tproxy",
+		"modprobe nft_socket",
+		"if ! nft -f -",
+	} {
+		if !strings.Contains(tp, mustContain) {
+			t.Fatalf("scripts/tproxy.sh missing %q", mustContain)
+		}
+	}
+
+	// 2. Validate LuCI JSON files parse cleanly
+	for _, jsonPath := range []string{
+		"luci/luci-app-eshopvpn.menu.json",
+		"luci/luci-app-eshopvpn.acl.json",
+	} {
+		raw, rErr := os.ReadFile(jsonPath)
+		if rErr != nil {
+			t.Fatalf("read %s: %v", jsonPath, rErr)
+		}
+		var obj map[string]any
+		if jErr := json.Unmarshal(raw, &obj); jErr != nil {
+			t.Fatalf("invalid JSON in %s: %v", jsonPath, jErr)
+		}
+	}
+
+	// 3. Validate LuCI JS view and UCI config
+	viewBytes, err := os.ReadFile("luci/luci-eshopvpn-view.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewStr := string(viewBytes)
+	for _, mustContain := range []string{
+		"eshopvpn RUNNING",
+		"eshopvpn NOT RUNNING",
+		"Open eshopvpn Web Panel",
+		"Listening Port",
+		"/tmp/eshopvpn.port",
+		"/etc/init.d/eshopvpn",
+	} {
+		if !strings.Contains(viewStr, mustContain) {
+			t.Fatalf("LuCI view missing %q", mustContain)
+		}
+	}
+
+	// 4. Validate install.sh apk + opkg + BBR + Packet Steering + LuCI cache flush
+	instBytes, err := os.ReadFile("install.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	instStr := string(instBytes)
+	for _, mustContain := range []string{
+		"apk update",
+		"apk add",
+		"opkg update",
+		"opkg install",
+		"xray-core kmod-nft-tproxy kmod-nft-socket ip-full ca-bundle",
+		"kmod-tcp-bbr",
+		"net.core.default_qdisc=fq_codel",
+		"net.ipv4.tcp_congestion_control=bbr",
+		"network.globals.packet_steering='1'",
+		"/tmp/luci-indexcache",
+	} {
+		if !strings.Contains(instStr, mustContain) {
+			t.Fatalf("install.sh missing %q", mustContain)
+		}
 	}
 }

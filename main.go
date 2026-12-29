@@ -84,26 +84,38 @@ func bindWithFallback(configuredAddr string, portFile string) (net.Listener, str
 		err         error
 	)
 
-	// 1. Try preferred port first (default 2017).
+	// 1. Try preferred port first (default 2017, or UCI-configured port).
 	ln, actualPort, err = tryListen(preferredPort)
 	if err != nil && preferredPort != 0 {
 		usedFallback = true
-		// 2. Scan fallback range 2018..2099.
-		for candidate := 2018; candidate <= 2099; candidate++ {
-			if candidate == preferredPort {
-				continue
-			}
+		// 2. Scan immediately adjacent ports (preferredPort+1 .. preferredPort+82) first.
+		maxAdj := preferredPort + 82
+		if maxAdj > 65535 {
+			maxAdj = 65535
+		}
+		for candidate := preferredPort + 1; candidate <= maxAdj; candidate++ {
 			if ln, actualPort, err = tryListen(candidate); err == nil {
 				break
 			}
 		}
-		// 3. Final fallback: OS-assigned ephemeral free port.
+		// 3. Scan standard fallback range 2018..2099 if still unbound.
+		if ln == nil {
+			for candidate := 2018; candidate <= 2099; candidate++ {
+				if candidate == preferredPort {
+					continue
+				}
+				if ln, actualPort, err = tryListen(candidate); err == nil {
+					break
+				}
+			}
+		}
+		// 4. Final fallback: OS-assigned ephemeral free port.
 		if ln == nil {
 			ln, actualPort, err = tryListen(0)
 		}
 	}
 	if err != nil || ln == nil {
-		return nil, "", 0, false, fmt.Errorf("unable to bind HTTP listener (tried %d, 2018-2099, and :0): %w", preferredPort, err)
+		return nil, "", 0, false, fmt.Errorf("unable to bind HTTP listener (tried %d, next ports, 2018-2099, and :0): %w", preferredPort, err)
 	}
 
 	if strings.TrimSpace(portFile) != "" {
@@ -205,7 +217,7 @@ func main() {
 		sig := <-sigCh
 		log.Printf("[eshopvpn] received signal %v, shutting down cleanly...", sig)
 		cancel()
-		_ = xrayMgr.Stop()
+		_ = xrayMgr.StopWithSettings(store.Snapshot().Settings)
 		if *portFileFlag != "" {
 			_ = os.Remove(*portFileFlag)
 		}
@@ -224,6 +236,11 @@ func (s *AppServer) buildRoutes() *http.ServeMux {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/api/state", s.handleState)
+	mux.HandleFunc("/api/status", s.handleStatus)
+	mux.HandleFunc("/api/start", s.handleStart)
+	mux.HandleFunc("/api/stop", s.handleStop)
+	mux.HandleFunc("/api/restart", s.handleRestart)
+	mux.HandleFunc("/api/service", s.handleServiceControl)
 	mux.HandleFunc("/api/import", s.handleImport)
 	mux.HandleFunc("/api/subscriptions/update", s.handleSubscriptionsUpdate)
 	mux.HandleFunc("/api/subscriptions", s.handleSubscriptionsDelete)
@@ -233,7 +250,6 @@ func (s *AppServer) buildRoutes() *http.ServeMux {
 	mux.HandleFunc("/api/nodes/ping", s.handleNodesPing)
 	mux.HandleFunc("/api/nodes/realping", s.handleNodesRealPing)
 	mux.HandleFunc("/api/nodes", s.handleNodesDelete)
-	mux.HandleFunc("/api/service", s.handleServiceControl)
 	mux.HandleFunc("/api/logs", s.handleLogs)
 	mux.HandleFunc("/api/config/preview", s.handleConfigPreview)
 	mux.HandleFunc("/api/settings", s.handleSettings)
@@ -243,7 +259,10 @@ func (s *AppServer) buildRoutes() *http.ServeMux {
 		log.Fatalf("embedded web fs error: %v", err)
 	}
 	fileServer := http.FileServer(http.FS(webRoot))
-	mux.Handle("/", fileServer)
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		fileServer.ServeHTTP(w, r)
+	}))
 
 	return mux
 }
@@ -889,6 +908,45 @@ func (s *AppServer) handleNodesRealPing(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+func (s *AppServer) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	snap := s.store.Snapshot()
+	st := s.xray.Status(snap.Settings.XrayBin)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"status":         st,
+		"active_port":    s.activePort,
+		"active_node_id": snap.ActiveNodeID,
+	})
+}
+
+func (s *AppServer) handleStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	s.executeServiceAction(w, "start")
+}
+
+func (s *AppServer) handleStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	s.executeServiceAction(w, "stop")
+}
+
+func (s *AppServer) handleRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	s.executeServiceAction(w, "restart")
+}
+
 func (s *AppServer) handleServiceControl(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -901,25 +959,23 @@ func (s *AppServer) handleServiceControl(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.executeServiceAction(w, strings.ToLower(strings.TrimSpace(req.Action)))
+}
 
+func (s *AppServer) executeServiceAction(w http.ResponseWriter, action string) {
 	snap := s.store.Snapshot()
-	action := strings.ToLower(strings.TrimSpace(req.Action))
-	if action == "toggle" {
-		if s.xray.IsRunning() {
-			action = "stop"
-		} else {
-			action = "start"
-		}
-	}
-
+	resolvedAction := action
 	var err error
+
 	switch action {
 	case "start":
 		err = s.xray.Start(snap)
 	case "stop":
-		err = s.xray.Stop()
+		err = s.xray.StopWithSettings(snap.Settings)
 	case "restart":
 		err = s.xray.Restart(snap)
+	case "toggle":
+		resolvedAction, err = s.xray.Toggle(snap)
 	default:
 		writeJSONError(w, http.StatusBadRequest, "action must be start, stop, restart, or toggle")
 		return
@@ -928,15 +984,21 @@ func (s *AppServer) handleServiceControl(w http.ResponseWriter, r *http.Request)
 	st := s.xray.Status(snap.Settings.XrayBin)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{
-			"ok":     false,
-			"error":  err.Error(),
-			"status": st,
+			"ok":             false,
+			"action":         resolvedAction,
+			"error":          err.Error(),
+			"status":         st,
+			"active_port":    s.activePort,
+			"active_node_id": snap.ActiveNodeID,
 		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":     true,
-		"status": st,
+		"ok":             true,
+		"action":         resolvedAction,
+		"status":         st,
+		"active_port":    s.activePort,
+		"active_node_id": snap.ActiveNodeID,
 	})
 }
 
@@ -1078,7 +1140,9 @@ func decodeJSONBody(r *http.Request, dst any) error {
 
 func writeJSON(w http.ResponseWriter, code int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(payload)
 }
