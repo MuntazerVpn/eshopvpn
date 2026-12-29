@@ -1,0 +1,66 @@
+#!/bin/sh /etc/rc.common
+# ==============================================================================
+# OpenWrt procd Init Script for eshopvpn
+# Developer: @aass554411 (https://t.me/aass554411)
+# Channel:   https://t.me/eshop_2
+#
+# Install path on OpenWrt: /etc/init.d/eshopvpn
+# Extreme Low-RAM Profile (<64MB free RAM):
+#   - eshopvpn Web UI: GOGC=20 GOMEMLIMIT=15MiB
+#   - xray-core child: GOGC=20 GOMEMLIMIT=30MiB (enforced by eshopvpn supervisor)
+# ==============================================================================
+
+START=99
+STOP=10
+USE_PROCD=1
+
+PROG="/usr/bin/eshopvpn"
+DATA_DIR="/etc/eshopvpn"
+DATA_FILE="${DATA_DIR}/data.json"
+TPROXY_SCRIPT="${DATA_DIR}/tproxy.sh"
+RUNTIME_DIR="/tmp/eshopvpn"
+PORT_FILE="/tmp/eshopvpn.port"
+
+start_service() {
+	[ -x "$PROG" ] || {
+		logger -t eshopvpn "ERROR: binary $PROG not found or not executable"
+		return 1
+	}
+
+	mkdir -p "$DATA_DIR" "$RUNTIME_DIR"
+	chmod 700 "$DATA_DIR" "$RUNTIME_DIR"
+	[ -f "$TPROXY_SCRIPT" ] && chmod +x "$TPROXY_SCRIPT"
+
+	procd_open_instance "eshopvpn"
+	procd_set_param command "$PROG" \
+		-data "$DATA_FILE" \
+		-tproxy "$TPROXY_SCRIPT" \
+		-portfile "$PORT_FILE"
+
+	# Extreme Low-RAM Go GC limits for eshopvpn Web UI (<64MB free RAM routers)
+	# Note: eshopvpn automatically spawns xray-core with GOGC=20 and GOMEMLIMIT=30MiB.
+	procd_set_param env GOGC=20 GOMEMLIMIT=15MiB
+
+	# Raise file descriptor ceiling for high-concurrency LAN TCP/UDP TProxy sockets
+	procd_set_param limits nofile="65535 65535"
+
+	# Auto-respawn daemon on unexpected crash (threshold=3600s, timeout=5s, retry=5)
+	procd_set_param respawn "${respawn_threshold:-3600}" "${respawn_timeout:-5}" "${respawn_retry:-5}"
+
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	# Fail-safe: tear down nftables TProxy rules so LAN clients never lose internet
+	if [ -x "$TPROXY_SCRIPT" ]; then
+		"$TPROXY_SCRIPT" stop >/dev/null 2>&1 || true
+	fi
+	rm -f "$PORT_FILE" 2>/dev/null || true
+}
+
+reload_service() {
+	stop
+	start
+}

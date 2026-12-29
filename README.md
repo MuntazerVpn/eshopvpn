@@ -42,7 +42,7 @@ wget -qO /tmp/install.sh https://raw.githubusercontent.com/MuntazerVpn/eshopvpn/
 
 ### Offline Installation (Release Bundle)
 
-Download `eshopvpn-openwrt-bundle.tar.gz` from [Releases](../../releases/latest), copy it to `/tmp` on your router, and run:
+Download [`dist/eshopvpn-openwrt-bundle.tar.gz`](https://raw.githubusercontent.com/MuntazerVpn/eshopvpn/main/dist/eshopvpn-openwrt-bundle.tar.gz), copy it to `/tmp` on your router, and run:
 
 ```sh
 cd /tmp

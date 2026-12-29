@@ -1,7 +1,4 @@
-# Compiled binaries & build output (published via GitHub Releases)
-dist/
-eshopvpn
-eshopvpn-linux-*
-*.tar.gz
+# Runtime & temporary files
 *.tmp
 data.json
+eshopvpn

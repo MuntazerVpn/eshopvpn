@@ -148,7 +148,7 @@ fetch_asset() {
 		fi
 	done
 
-	base_url="${ESHOPVPN_BASE_URL:-https://github.com/MuntazerVpn/eshopvpn/releases/latest/download}"
+	base_url="${ESHOPVPN_BASE_URL:-https://raw.githubusercontent.com/MuntazerVpn/eshopvpn/main/dist}"
 	if [ -n "$base_url" ]; then
 		url="${base_url%/}/${src_name}"
 		echo "[eshopvpn] Downloading ${url} ..."
