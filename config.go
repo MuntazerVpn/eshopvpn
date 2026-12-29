@@ -4,14 +4,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 )
 
 // DefaultPortFile stores the active HTTP listener port on tmpfs (/tmp/eshopvpn.port).
-const DefaultPortFile = "/tmp/eshopvpn.port"
+const (
+	DefaultPortFile     = "/tmp/eshopvpn.port"
+	DefaultPrimaryDNS   = "1.1.1.1"
+	DefaultSecondaryDNS = "8.8.8.8"
+)
 
 // privateIPCIDRs defines all RFC1918, RFC6598 (CGNAT), loopback, link-local,
 // multicast, and IPv6 ULA/link-local ranges so Xray bypasses LAN/private traffic
@@ -67,6 +74,8 @@ type AppSettings struct {
 	FragmentPackets  string   `json:"fragment_packets"`  // e.g. "tlshello" or "1-3"
 	FragmentLength   string   `json:"fragment_length"`   // e.g. "10-20"
 	FragmentInterval string   `json:"fragment_interval"` // e.g. "10-20"
+	PrimaryDNS       string   `json:"primaryDns"`
+	SecondaryDNS     string   `json:"secondaryDns"`
 	DirectDomains    []string `json:"direct_domains,omitempty"`
 	ProxyDomains     []string `json:"proxy_domains,omitempty"`
 	BlockDomains     []string `json:"block_domains,omitempty"`
@@ -103,6 +112,8 @@ func DefaultSettings() AppSettings {
 		FragmentPackets:  "tlshello",
 		FragmentLength:   "10-20",
 		FragmentInterval: "10-20",
+		PrimaryDNS:       DefaultPrimaryDNS,
+		SecondaryDNS:     DefaultSecondaryDNS,
 	}
 }
 
@@ -148,6 +159,140 @@ func LoadDataStore(path string) (*DataStore, error) {
 		ds.data.Nodes = []Node{}
 	}
 	return ds, nil
+}
+
+func isValidUnicastDNSIP(ip net.IP) bool {
+	return ip != nil && !ip.IsUnspecified() && !ip.IsMulticast() && !ip.Equal(net.IPv4bcast)
+}
+
+func isValidDNSHost(host string) bool {
+	h := strings.TrimSpace(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "["))
+	if h == "" {
+		return false
+	}
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return isValidUnicastDNSIP(ip)
+	}
+	if len(h) > 253 {
+		return false
+	}
+	labels := strings.Split(h, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for i, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 || lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		allDigits := true
+		for j := 0; j < len(lbl); j++ {
+			c := lbl[j]
+			isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+			isDigit := c >= '0' && c <= '9'
+			if !isAlpha && !isDigit && c != '-' {
+				return false
+			}
+			if !isDigit {
+				allDigits = false
+			}
+		}
+		// Reject all-numeric TLDs so invalid IPv4 strings like 1.1.1.999 are never mistaken for domains.
+		if i == len(labels)-1 && allDigits {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateDNSServer validates and normalizes a single Xray-compatible DNS server entry
+// (IPv4/IPv6 literal, "localhost", DoH https://.../dns-query, https+local://..., tcp://..., or quic+local://...).
+func ValidateDNSServer(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("DNS address cannot be empty")
+	}
+	if strings.ContainsAny(s, " \t\r\n\"'\\") {
+		return "", fmt.Errorf("DNS address %q contains invalid characters", s)
+	}
+
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return "", fmt.Errorf("malformed DNS URL %q: %w", s, err)
+		}
+		if u.User != nil || u.Fragment != "" {
+			return "", fmt.Errorf("DNS URL %q must not contain credentials or fragments", s)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme == "http" {
+			return "", errors.New("plain http:// DNS is not supported by xray-core; use https:// for DoH (e.g. https://1.1.1.1/dns-query)")
+		}
+		if !isValidDNSHost(u.Hostname()) {
+			return "", fmt.Errorf("invalid DNS host %q in %q", u.Hostname(), s)
+		}
+		if portStr := u.Port(); portStr != "" {
+			p, pErr := strconv.Atoi(portStr)
+			if pErr != nil || p < 1 || p > 65535 {
+				return "", fmt.Errorf("invalid DNS port %q in %q", portStr, s)
+			}
+		}
+		switch scheme {
+		case "https", "https+local":
+			if u.Path == "" || u.Path == "/" {
+				return "", fmt.Errorf("DoH URL %q must include a query path such as /dns-query", s)
+			}
+			return s, nil
+		case "tcp", "tcp+local", "quic+local":
+			if u.Path != "" && u.Path != "/" {
+				return "", fmt.Errorf("%s DNS URL %q must not include a URL path", scheme, s)
+			}
+			return s, nil
+		default:
+			return "", fmt.Errorf("unsupported DNS URL scheme %q (use IPv4 or https://.../dns-query)", u.Scheme)
+		}
+	}
+
+	if strings.EqualFold(s, "localhost") {
+		return "localhost", nil
+	}
+
+	// Normalize optional ":53" suffix on bare IPv4/IPv6 inputs; reject non-53 bare host:port without tcp:// scheme.
+	if h, pStr, err := net.SplitHostPort(s); err == nil {
+		ip := net.ParseIP(strings.TrimPrefix(strings.TrimSuffix(h, "]"), "["))
+		if !isValidUnicastDNSIP(ip) {
+			return "", fmt.Errorf("invalid DNS IP address %q", h)
+		}
+		if pStr != "53" {
+			return "", fmt.Errorf("custom DNS port %s requires tcp://%s (or DoH https://...)", pStr, s)
+		}
+		return ip.String(), nil
+	}
+
+	ip := net.ParseIP(strings.TrimPrefix(strings.TrimSuffix(s, "]"), "["))
+	if !isValidUnicastDNSIP(ip) {
+		return "", fmt.Errorf("invalid DNS server %q (enter an IPv4 address like 1.1.1.1 or a DoH URL like https://1.1.1.1/dns-query)", s)
+	}
+	return ip.String(), nil
+}
+
+// ValidateDNSSettings validates primary (required) and secondary (optional) DNS inputs before saving.
+func ValidateDNSSettings(primary, secondary string) (string, string, error) {
+	pNorm, err := ValidateDNSServer(primary)
+	if err != nil {
+		return "", "", fmt.Errorf("Primary DNS: %w", err)
+	}
+	secTrim := strings.TrimSpace(secondary)
+	if secTrim == "" {
+		return pNorm, "", nil
+	}
+	sNorm, err := ValidateDNSServer(secTrim)
+	if err != nil {
+		return "", "", fmt.Errorf("Secondary DNS: %w", err)
+	}
+	return pNorm, sNorm, nil
 }
 
 func sanitizeSettings(s *AppSettings) {
@@ -202,6 +347,25 @@ func sanitizeSettings(s *AppSettings) {
 		s.FragmentInterval = def.FragmentInterval
 	} else {
 		s.FragmentInterval = strings.TrimSpace(s.FragmentInterval)
+	}
+	s.PrimaryDNS = strings.TrimSpace(s.PrimaryDNS)
+	s.SecondaryDNS = strings.TrimSpace(s.SecondaryDNS)
+	if s.PrimaryDNS == "" {
+		s.PrimaryDNS = def.PrimaryDNS
+		if s.SecondaryDNS == "" {
+			s.SecondaryDNS = def.SecondaryDNS
+		}
+	} else if normP, pErr := ValidateDNSServer(s.PrimaryDNS); pErr == nil {
+		s.PrimaryDNS = normP
+	} else {
+		s.PrimaryDNS = def.PrimaryDNS
+	}
+	if s.SecondaryDNS != "" {
+		if normS, sErr := ValidateDNSServer(s.SecondaryDNS); sErr == nil {
+			s.SecondaryDNS = normS
+		} else {
+			s.SecondaryDNS = def.SecondaryDNS
+		}
 	}
 	s.DirectDomains = cleanRuleSlice(s.DirectDomains)
 	s.ProxyDomains = cleanRuleSlice(s.ProxyDomains)
@@ -320,6 +484,7 @@ func GetActiveNode(d AppData) (*Node, error) {
 
 type XrayFullConfig struct {
 	Log       XrayLogConfig     `json:"log"`
+	DNS       *XrayDNSConfig    `json:"dns,omitempty"`
 	Inbounds  []XrayInbound     `json:"inbounds"`
 	Outbounds []XrayOutbound    `json:"outbounds"`
 	Routing   XrayRoutingConfig `json:"routing"`
@@ -328,6 +493,25 @@ type XrayFullConfig struct {
 type XrayLogConfig struct {
 	Access   string `json:"access"`
 	Loglevel string `json:"loglevel"`
+}
+
+type XrayDNSConfig struct {
+	Servers       []string `json:"servers"`
+	QueryStrategy string   `json:"queryStrategy"`
+}
+
+// BuildXrayDNSServers returns the deduplicated list of validated DNS servers for xray-core.
+func BuildXrayDNSServers(s AppSettings) []string {
+	primary := strings.TrimSpace(s.PrimaryDNS)
+	if primary == "" {
+		primary = DefaultPrimaryDNS
+	}
+	servers := []string{primary}
+	secondary := strings.TrimSpace(s.SecondaryDNS)
+	if secondary != "" && !strings.EqualFold(secondary, primary) {
+		servers = append(servers, secondary)
+	}
+	return servers
 }
 
 type XrayInbound struct {
@@ -387,6 +571,7 @@ func buildFragmentOutbound(s AppSettings) XrayOutbound {
 
 // GenerateXrayConfig builds a lightweight, maximum-speed Xray-core JSON configuration:
 //   - Zero geosite.dat / geoip.dat loading by default (<64MB RAM friendly)
+//   - Custom DNS block ("queryStrategy": "UseIPv4") + port 53 dns-out interceptor (supports IPv4 & DoH)
 //   - dokodemo-door TProxy inbound (TCP+UDP) with sniffing routeOnly: true
 //   - domainStrategy: "AsIs" + tcpNoDelay: true + tcpKeepAliveIdle: 300
 //   - Optional TLS Fragment freedom outbound chained via dialerProxy: "fragment"
@@ -412,7 +597,7 @@ func GenerateXrayConfig(d AppData, xrayMajorVersion int) ([]byte, *Node, error) 
 
 	var inbounds []XrayInbound
 
-	// 1. Native nftables TProxy Inbound (TCP + UDP including DNS/QUIC).
+	// 1. Native nftables TProxy Inbound (TCP + UDP including DNS).
 	inbounds = append(inbounds, XrayInbound{
 		Tag:      "tproxy-in",
 		Listen:   "0.0.0.0",
@@ -488,7 +673,14 @@ func GenerateXrayConfig(d AppData, xrayMajorVersion int) ([]byte, *Node, error) 
 		Settings: blockSettings,
 	}
 
-	outbounds := []XrayOutbound{proxyOutbound, directOutbound, blockOutbound}
+	dnsSettings, _ := json.Marshal(map[string]any{})
+	dnsOutbound := XrayOutbound{
+		Tag:      "dns-out",
+		Protocol: "dns",
+		Settings: dnsSettings,
+	}
+
+	outbounds := []XrayOutbound{proxyOutbound, directOutbound, blockOutbound, dnsOutbound}
 	if s.EnableFragment {
 		outbounds = append(outbounds, buildFragmentOutbound(s))
 	}
@@ -528,6 +720,19 @@ func GenerateXrayConfig(d AppData, xrayMajorVersion int) ([]byte, *Node, error) 
 		OutboundTag: "direct",
 	})
 
+	// Intercept WAN port 53 DNS queries from TProxy / SOCKS clients so Xray resolves them
+	// via the configured DNS servers (IPv4 or DoH, e.g. Cloudflare / AdGuard AdBlock / Quad9).
+	dnsInboundTags := []string{"tproxy-in"}
+	if s.SocksPort > 0 {
+		dnsInboundTags = append(dnsInboundTags, "socks-in")
+	}
+	rules = append(rules, XrayRoutingRule{
+		Type:        "field",
+		InboundTag:  dnsInboundTags,
+		Port:        "53",
+		OutboundTag: "dns-out",
+	})
+
 	// Default Catch-All -> Proxy all WAN TCP & UDP traffic with zero DNS lookup delay.
 	rules = append(rules, XrayRoutingRule{
 		Type:        "field",
@@ -535,11 +740,17 @@ func GenerateXrayConfig(d AppData, xrayMajorVersion int) ([]byte, *Node, error) 
 		OutboundTag: "proxy",
 	})
 
+	dnsCfg := &XrayDNSConfig{
+		Servers:       BuildXrayDNSServers(s),
+		QueryStrategy: "UseIPv4",
+	}
+
 	cfg := XrayFullConfig{
 		Log: XrayLogConfig{
 			Access:   "none",
 			Loglevel: s.LogLevel,
 		},
+		DNS:       dnsCfg,
 		Inbounds:  inbounds,
 		Outbounds: outbounds,
 		Routing: XrayRoutingConfig{
@@ -571,6 +782,10 @@ func GenerateEphemeralTestConfig(s AppSettings, target Node, localHTTPPort int, 
 		Log: XrayLogConfig{
 			Access:   "none",
 			Loglevel: "none",
+		},
+		DNS: &XrayDNSConfig{
+			Servers:       BuildXrayDNSServers(s),
+			QueryStrategy: "UseIPv4",
 		},
 		Inbounds: []XrayInbound{{
 			Tag:      "test-http",

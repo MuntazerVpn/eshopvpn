@@ -26,6 +26,8 @@
   - Native kernel `nftables` TProxy (`table inet eshopvpn`) for LAN TCP & UDP (no TUN user-space copy overhead).
   - Blocks QUIC / HTTP3 (`udp dport 443 drop`) in `prerouting` so YouTube, TikTok, and Instagram lock onto stable TCP 443 without stalling.
   - `domainStrategy: "AsIs"`, `tcpNoDelay: true`, `tcpKeepAliveIdle: 300`, optimized `["http", "tls"]` `routeOnly: true` sniffing, and `xtls-rprx-vision` zero-copy flow.
+- **Customizable DNS & AdBlock / DoH Support:**
+  - Built-in **DNS Settings** presets (`Cloudflare`, `Google`, `AdGuard AdBlock`, `Quad9`, and `Custom` IPv4 / DoH `https://.../dns-query`) routed cleanly via Xray's `"dns"` (`"queryStrategy": "UseIPv4"`) with live restart on save.
 - **CDN / Bug-Host & ISP DPI Bypass:**
   - **TLS Fragment** toggle (`tlshello`, length `10-20`, interval `10-20`) chained cleanly with `SO_MARK` loop protection.
   - **Real HTTP 204 Delay Test** (`http://cp.cloudflare.com/generate_204` through `xray-core`) alongside **TCP Ping**.

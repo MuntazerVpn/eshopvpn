@@ -890,7 +890,40 @@
     </section>
 
     <!-- ==================== TAB 3: SETTINGS ==================== -->
-    <section id="tab-settings" class="tab-pane">
+    <section id="tab-settings" class="tab-pane" oninput="markSettingsDirty()" onchange="markSettingsDirty()">
+      <!-- DNS Settings -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">DNS Settings</h2>
+            <span class="card-sub">IPv4 or DoH (e.g. https://1.1.1.1/dns-query) · Query Strategy: UseIPv4</span>
+          </div>
+          <button class="btn btn-sm btn-primary" id="btnSaveDNSQuick" onclick="saveSettings()">Save</button>
+        </div>
+
+        <div class="field">
+          <label class="lbl" for="setDNSPreset">DNS Preset</label>
+          <select id="setDNSPreset" onchange="onDNSPresetChange()">
+            <option value="cloudflare">Cloudflare (1.1.1.1 / 1.0.0.1)</option>
+            <option value="google">Google (8.8.8.8 / 8.8.4.4)</option>
+            <option value="adguard">AdGuard AdBlock (94.140.14.14 / 94.140.15.15)</option>
+            <option value="quad9">Quad9 (9.9.9.9 / 149.112.112.112)</option>
+            <option value="custom">Custom</option>
+          </select>
+        </div>
+
+        <div class="field-grid">
+          <div class="field">
+            <label class="lbl" for="setPrimaryDNS">Primary DNS</label>
+            <input type="text" id="setPrimaryDNS" value="1.1.1.1" placeholder="1.1.1.1 or https://1.1.1.1/dns-query" oninput="onDNSInputManual()">
+          </div>
+          <div class="field">
+            <label class="lbl" for="setSecondaryDNS">Secondary DNS (Optional)</label>
+            <input type="text" id="setSecondaryDNS" value="8.8.8.8" placeholder="8.8.8.8 or leave empty" oninput="onDNSInputManual()">
+          </div>
+        </div>
+      </div>
+
       <!-- DPI & CDN Bypass -->
       <div class="card">
         <div class="card-header">
@@ -1539,7 +1572,11 @@
       }
 
       renderConfigsTab();
-      populateSettingsForm(s);
+      if (!settingsDirty) {
+        populateSettingsForm(s);
+      } else {
+        document.getElementById('aboutActivePort').textContent = 'Port :' + (appState.active_port || 2017);
+      }
     }
 
     function renderConfigsTab() {
@@ -2017,7 +2054,49 @@
       }
     }
 
-    // ==================== SETTINGS ====================
+    // ==================== SETTINGS & DNS PRESETS ====================
+
+    var settingsDirty = false;
+    var DNS_PRESETS = {
+      cloudflare: { primary: '1.1.1.1', secondary: '1.0.0.1' },
+      google:     { primary: '8.8.8.8', secondary: '8.8.4.4' },
+      adguard:    { primary: '94.140.14.14', secondary: '94.140.15.15' },
+      quad9:      { primary: '9.9.9.9', secondary: '149.112.112.112' }
+    };
+
+    function markSettingsDirty() {
+      settingsDirty = true;
+    }
+
+    function detectDNSPresetKey(primary, secondary) {
+      var p = String(primary || '').trim();
+      var sec = String(secondary || '').trim();
+      var keys = Object.keys(DNS_PRESETS);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        if (DNS_PRESETS[k].primary === p && DNS_PRESETS[k].secondary === sec) {
+          return k;
+        }
+      }
+      return 'custom';
+    }
+
+    function onDNSPresetChange() {
+      var sel = document.getElementById('setDNSPreset').value;
+      var preset = DNS_PRESETS[sel];
+      if (preset) {
+        document.getElementById('setPrimaryDNS').value = preset.primary;
+        document.getElementById('setSecondaryDNS').value = preset.secondary;
+      } else {
+        document.getElementById('setPrimaryDNS').focus();
+      }
+      settingsDirty = true;
+    }
+
+    function onDNSInputManual() {
+      document.getElementById('setDNSPreset').value = 'custom';
+      settingsDirty = true;
+    }
 
     function toggleFragmentFields() {
       var on = document.getElementById('setEnableFragment').checked;
@@ -2025,6 +2104,17 @@
     }
 
     function populateSettingsForm(s) {
+      var primaryDns = (s.primaryDns != null && String(s.primaryDns).trim() !== '')
+        ? String(s.primaryDns).trim()
+        : '1.1.1.1';
+      var secondaryDns = (s.secondaryDns != null)
+        ? String(s.secondaryDns).trim()
+        : '8.8.8.8';
+
+      document.getElementById('setPrimaryDNS').value = primaryDns;
+      document.getElementById('setSecondaryDNS').value = secondaryDns;
+      document.getElementById('setDNSPreset').value = detectDNSPresetKey(primaryDns, secondaryDns);
+
       document.getElementById('setEnableFragment').checked = !!s.enable_fragment;
       document.getElementById('setFragPackets').value = s.fragment_packets || 'tlshello';
       document.getElementById('setFragLength').value = s.fragment_length || '10-20';
@@ -2058,8 +2148,19 @@
     }
 
     async function saveSettings() {
+      var primaryDns = document.getElementById('setPrimaryDNS').value.trim();
+      var secondaryDns = document.getElementById('setSecondaryDNS').value.trim();
+      if (!primaryDns) {
+        showToast('Primary DNS cannot be empty', true);
+        document.getElementById('setPrimaryDNS').focus();
+        return;
+      }
+
       var btn = document.getElementById('btnSaveSettings');
+      var btnQuick = document.getElementById('btnSaveDNSQuick');
       btn.disabled = true;
+      if (btnQuick) btnQuick.disabled = true;
+
       var cur = appState.settings || {};
       var payload = {
         listen_addr: document.getElementById('setListenAddr').value.trim(),
@@ -2080,6 +2181,8 @@
         fragment_packets: document.getElementById('setFragPackets').value,
         fragment_length: document.getElementById('setFragLength').value.trim() || '10-20',
         fragment_interval: document.getElementById('setFragInterval').value.trim() || '10-20',
+        primaryDns: primaryDns,
+        secondaryDns: secondaryDns,
         direct_domains: splitLinesClean('setDirectDomains'),
         proxy_domains: cur.proxy_domains || [],
         block_domains: splitLinesClean('setBlockDomains'),
@@ -2093,10 +2196,13 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
-        });
-        await loadState(false);
+        }, 15000);
+        settingsDirty = false;
+        await fetchStatus(false);
         if (res.restart_error) {
           showToast('Saved, but Xray restart reported: ' + res.restart_error, true);
+        } else if (res.restarted) {
+          showToast('Settings saved & Xray restarted');
         } else {
           showToast('Settings saved');
         }
@@ -2104,6 +2210,7 @@
         showToast(err.message, true);
       } finally {
         btn.disabled = false;
+        if (btnQuick) btnQuick.disabled = false;
       }
     }
 

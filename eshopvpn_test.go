@@ -575,3 +575,203 @@ func TestTProxyLuCIAndInstallerAssets(t *testing.T) {
 		}
 	}
 }
+
+func TestDNSSettingsValidationConfigAndLiveRestart(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 1. Backward compatibility: legacy data.json without primaryDns / secondaryDns must default to 1.1.1.1 / 8.8.8.8
+	legacyPath := filepath.Join(tmpDir, "legacy-data.json")
+	legacyJSON := `{"active_node_id":"","settings":{"listen_addr":"0.0.0.0:2017","tproxy_port":12345},"subscriptions":[],"nodes":[]}`
+	if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	legacyStore, err := LoadDataStore(legacyPath)
+	if err != nil {
+		t.Fatalf("LoadDataStore legacy failed: %v", err)
+	}
+	snapLegacy := legacyStore.Snapshot()
+	if snapLegacy.Settings.PrimaryDNS != "1.1.1.1" || snapLegacy.Settings.SecondaryDNS != "8.8.8.8" {
+		t.Fatalf("expected backward-compatible defaults 1.1.1.1 / 8.8.8.8, got %q / %q",
+			snapLegacy.Settings.PrimaryDNS, snapLegacy.Settings.SecondaryDNS)
+	}
+
+	// 2. DNS validator: accept IPv4, DoH URLs, and optional empty secondary; reject malformed values
+	validCases := [][2]string{
+		{"1.1.1.1", "1.0.0.1"},
+		{"8.8.8.8", "8.8.4.4"},
+		{"94.140.14.14", "94.140.15.15"},
+		{"9.9.9.9", "149.112.112.112"},
+		{"https://1.1.1.1/dns-query", ""},
+		{"https://dns.adguard-dns.com/dns-query", "94.140.14.14"},
+	}
+	for _, tc := range validCases {
+		if _, _, vErr := ValidateDNSSettings(tc[0], tc[1]); vErr != nil {
+			t.Fatalf("expected DNS pair (%q, %q) to be valid, got error: %v", tc[0], tc[1], vErr)
+		}
+	}
+
+	invalidCases := [][2]string{
+		{"", "8.8.8.8"},
+		{"999.999.999.999", "8.8.8.8"},
+		{"1.1.1.256", ""},
+		{"0.0.0.0", ""},
+		{"255.255.255.255", ""},
+		{"dns.google", ""},
+		{"http://1.1.1.1/dns-query", ""},
+		{"https://1.1.1.1", ""},
+		{"https://1.1.1.1/", ""},
+		{"https://1.1.1.999/dns-query", ""},
+		{"1.1.1.1", "bad_secondary_dns"},
+	}
+	for _, tc := range invalidCases {
+		if _, _, vErr := ValidateDNSSettings(tc[0], tc[1]); vErr == nil {
+			t.Fatalf("expected DNS pair (%q, %q) to be rejected", tc[0], tc[1])
+		}
+	}
+
+	// 3. Live settings save: verify Xray config "dns" block generation and smooth automatic xray-core restart
+	mockXray := filepath.Join(tmpDir, "mock-xray")
+	mockScript := `#!/bin/sh
+if [ "${1:-}" = "version" ]; then
+	echo "Xray 25.1.30 (Xray, Penetrates Everything.)"
+	exit 0
+fi
+if [ "${1:-}" = "run" ] && [ "${2:-}" = "-test" ]; then
+	exit 0
+fi
+trap 'exit 0' TERM INT
+while :; do
+	sleep 1
+done
+`
+	if err := os.WriteFile(mockXray, []byte(mockScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	confPath := filepath.Join(tmpDir, "xray-config.json")
+	dataPath := filepath.Join(tmpDir, "data.json")
+	store, err := LoadDataStore(dataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := ParseLink("vless://b831381d-6324-4d53-ad4f-8cda48b30811@104.16.1.1:443?type=ws&security=tls&sni=example.com#DNSNode", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Update(true, func(d *AppData) error {
+		d.Settings.XrayBin = mockXray
+		d.Settings.XrayConfPath = confPath
+		d.Settings.EnableTProxy = false
+		d.Nodes = []Node{*node}
+		d.ActiveNodeID = node.ID
+		return nil
+	})
+
+	srv := &AppServer{store: store, xray: NewXrayManager(), activePort: 2017}
+	ts := httptest.NewServer(srv.buildRoutes())
+	defer ts.Close()
+	defer srv.xray.Stop()
+
+	// Verify Web UI contains DNS Settings card & presets
+	uiResp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uiHTMLBytes, _ := io.ReadAll(uiResp.Body)
+	_ = uiResp.Body.Close()
+	uiHTML := string(uiHTMLBytes)
+	for _, token := range []string{
+		"DNS Settings",
+		"Cloudflare (1.1.1.1 / 1.0.0.1)",
+		"Google (8.8.8.8 / 8.8.4.4)",
+		"AdGuard AdBlock (94.140.14.14 / 94.140.15.15)",
+		"Quad9 (9.9.9.9 / 149.112.112.112)",
+		"Custom",
+		"primaryDns",
+		"secondaryDns",
+	} {
+		if !strings.Contains(uiHTML, token) {
+			t.Fatalf("Web UI missing DNS UI element %q", token)
+		}
+	}
+
+	// Start Xray and capture initial PID
+	sResp, err := http.Post(ts.URL+"/api/start", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sBody struct {
+		OK     bool          `json:"ok"`
+		Status ServiceStatus `json:"status"`
+	}
+	_ = json.NewDecoder(sResp.Body).Decode(&sBody)
+	_ = sResp.Body.Close()
+	if !sBody.OK || !sBody.Status.Running {
+		t.Fatalf("failed initial start: %+v", sBody)
+	}
+	initialPID := sBody.Status.PID
+
+	// Save new DNS (DoH primary + optional empty secondary) while running -> must restart xray-core smoothly
+	curSet := store.Snapshot().Settings
+	curSet.PrimaryDNS = "https://1.1.1.1/dns-query"
+	curSet.SecondaryDNS = ""
+	payBytes, _ := json.Marshal(curSet)
+	saveResp, err := http.Post(ts.URL+"/api/settings", "application/json", bytes.NewReader(payBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saveBody struct {
+		OK           bool          `json:"ok"`
+		Restarted    bool          `json:"restarted"`
+		RestartError string        `json:"restart_error"`
+		Status       ServiceStatus `json:"status"`
+	}
+	_ = json.NewDecoder(saveResp.Body).Decode(&saveBody)
+	_ = saveResp.Body.Close()
+	if saveResp.StatusCode != http.StatusOK || !saveBody.OK || !saveBody.Restarted || saveBody.RestartError != "" {
+		t.Fatalf("expected smooth restart on DNS save, got code=%d body=%+v", saveResp.StatusCode, saveBody)
+	}
+	if !saveBody.Status.Running || saveBody.Status.PID == initialPID {
+		t.Fatalf("expected new running PID after restart (old=%d, new=%d)", initialPID, saveBody.Status.PID)
+	}
+	newPID := saveBody.Status.PID
+
+	// Verify generated xray-config.json contains exact "dns" section with UseIPv4
+	rawXrayCfg, err := os.ReadFile(confPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var genCfg XrayFullConfig
+	if err := json.Unmarshal(rawXrayCfg, &genCfg); err != nil {
+		t.Fatal(err)
+	}
+	if genCfg.DNS == nil || genCfg.DNS.QueryStrategy != "UseIPv4" ||
+		len(genCfg.DNS.Servers) != 1 || genCfg.DNS.Servers[0] != "https://1.1.1.1/dns-query" {
+		t.Fatalf("unexpected generated Xray DNS config: %+v", genCfg.DNS)
+	}
+
+	// Verify reloaded store keeps optional empty secondaryDns=""
+	reloadedStore, err := LoadDataStore(dataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloadedStore.Snapshot().Settings.SecondaryDNS != "" {
+		t.Fatalf("expected empty optional secondaryDns to persist across reload, got %q", reloadedStore.Snapshot().Settings.SecondaryDNS)
+	}
+
+	// Attempt to save invalid DNS -> must return HTTP 400 and leave running xray-core untouched
+	badSet := store.Snapshot().Settings
+	badSet.PrimaryDNS = "http://invalid-plain-http/dns-query"
+	badBytes, _ := json.Marshal(badSet)
+	badResp, err := http.Post(ts.URL+"/api/settings", "application/json", bytes.NewReader(badBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 on invalid DNS, got %d", badResp.StatusCode)
+	}
+	if !srv.xray.IsRunning() || srv.xray.Status(mockXray).PID != newPID {
+		t.Fatalf("invalid DNS request must not disrupt running xray-core instance")
+	}
+}

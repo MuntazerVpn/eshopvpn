@@ -1040,13 +1040,30 @@ func (s *AppServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		AppSettings
-		NewPassword   string `json:"new_password"`
-		ClearPassword bool   `json:"clear_password"`
+		PrimaryDNSSnake   string `json:"primary_dns"`
+		SecondaryDNSSnake string `json:"secondary_dns"`
+		NewPassword       string `json:"new_password"`
+		ClearPassword     bool   `json:"clear_password"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+
+	if strings.TrimSpace(req.PrimaryDNS) == "" && strings.TrimSpace(req.PrimaryDNSSnake) != "" {
+		req.PrimaryDNS = req.PrimaryDNSSnake
+	}
+	if strings.TrimSpace(req.SecondaryDNS) == "" && strings.TrimSpace(req.SecondaryDNSSnake) != "" {
+		req.SecondaryDNS = req.SecondaryDNSSnake
+	}
+
+	validPrimary, validSecondary, dnsErr := ValidateDNSSettings(req.PrimaryDNS, req.SecondaryDNS)
+	if dnsErr != nil {
+		writeJSONError(w, http.StatusBadRequest, dnsErr.Error())
+		return
+	}
+	req.PrimaryDNS = validPrimary
+	req.SecondaryDNS = validSecondary
 
 	err := s.store.Update(true, func(d *AppData) error {
 		existingPass := d.Settings.AuthPass
@@ -1071,16 +1088,24 @@ func (s *AppServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	snap := s.store.Snapshot()
+	s.xray.Logf("Settings saved (DNS: %s)", strings.Join(BuildXrayDNSServers(snap.Settings), ", "))
+
 	var restartErr string
+	restarted := false
 	if s.xray.IsRunning() {
 		if err := s.xray.Restart(snap); err != nil {
 			restartErr = err.Error()
+		} else {
+			restarted = true
 		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
+		"restarted":     restarted,
 		"restart_error": restartErr,
+		"settings":      func() AppSettings { cp := snap.Settings; cp.AuthPass = ""; return cp }(),
+		"status":        s.xray.Status(snap.Settings.XrayBin),
 	})
 }
 
