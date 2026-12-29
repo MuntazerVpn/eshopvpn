@@ -1,0 +1,2039 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="description" content="eshopvpn — Lightweight OpenWrt nftables TProxy & Xray-Core Web Manager">
+  <meta name="theme-color" content="#0b1117">
+  <title>eshopvpn</title>
+  <style>
+    :root {
+      --bg: #0b1117;
+      --bg-elev: #121b24;
+      --bg-card: #16212c;
+      --bg-input: #0e161e;
+      --border: #233343;
+      --border-strong: #2f455a;
+      --text: #e7eff6;
+      --text-muted: #8ca2b7;
+      --accent: #14b8a6;
+      --accent-hover: #0d9488;
+      --accent-soft: rgba(20, 184, 166, 0.14);
+      --ok: #22c55e;
+      --ok-soft: rgba(34, 197, 94, 0.15);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.15);
+      --err: #ef4444;
+      --err-soft: rgba(239, 68, 68, 0.15);
+      --radius: 14px;
+      --radius-sm: 10px;
+      --nav-h: 66px;
+      --shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, sans-serif;
+      font-size: 14px;
+      line-height: 1.45;
+      min-height: 100vh;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    /* Top App Header */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(11, 17, 23, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 16px;
+    }
+    .topbar-inner {
+      max-width: 760px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: var(--accent-soft);
+      border: 1px solid rgba(20, 184, 166, 0.35);
+      display: grid;
+      place-items: center;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+    .brand-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      display: block;
+      margin-top: -1px;
+    }
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .status-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+    }
+    .status-chip.online {
+      background: var(--ok-soft);
+      border-color: rgba(34, 197, 94, 0.38);
+      color: #4ade80;
+    }
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    /* Main Container */
+    .container {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 16px 14px calc(var(--nav-h) + 96px);
+    }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+
+    /* Cards */
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      margin-bottom: 14px;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.16);
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .card-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      color: var(--text);
+    }
+    .card-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    /* Connection Summary Hero */
+    .hero-card {
+      background: linear-gradient(165deg, #162430 0%, #121b24 100%);
+      border-color: var(--border-strong);
+    }
+    .hero-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .hero-state {
+      font-size: 22px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      margin: 2px 0 4px;
+    }
+    .hero-state.running { color: #4ade80; }
+    .hero-meta {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-top: 14px;
+    }
+    .metric-box {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 9px 10px;
+    }
+    .metric-label {
+      font-size: 11px;
+      color: var(--text-muted);
+      display: block;
+    }
+    .metric-val {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text);
+      margin-top: 2px;
+      display: block;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elev);
+      color: var(--text);
+      padding: 8px 13px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.08s ease;
+      user-select: none;
+    }
+    .btn:hover { background: #1c2a38; border-color: #3d5973; }
+    .btn:active { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #041311;
+      font-weight: 700;
+    }
+    .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .btn-danger {
+      background: var(--err-soft);
+      border-color: rgba(239, 68, 68, 0.35);
+      color: #fca5a5;
+    }
+    .btn-danger:hover { background: rgba(239, 68, 68, 0.25); }
+    .btn-sm {
+      padding: 5px 9px;
+      font-size: 12px;
+      border-radius: 8px;
+    }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    /* Protocol & Latency Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      background: rgba(20, 184, 166, 0.16);
+      color: #5eead4;
+      border: 1px solid rgba(20, 184, 166, 0.3);
+      flex-shrink: 0;
+    }
+    .badge-vmess { background: rgba(56, 189, 248, 0.15); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.3); }
+    .badge-trojan { background: rgba(245, 158, 11, 0.15); color: #fcd34d; border-color: rgba(245, 158, 11, 0.3); }
+    .badge-ss { background: rgba(52, 211, 153, 0.15); color: #6ee7b7; border-color: rgba(52, 211, 153, 0.3); }
+    .badge-wg { background: rgba(251, 113, 133, 0.15); color: #fda4af; border-color: rgba(251, 113, 133, 0.3); }
+
+    .lat-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+    }
+    .lat-pill.good { color: #4ade80; border-color: rgba(34, 197, 94, 0.35); background: var(--ok-soft); }
+    .lat-pill.warn { color: #fbbf24; border-color: rgba(245, 158, 11, 0.35); background: var(--warn-soft); }
+    .lat-pill.bad  { color: #f87171; border-color: rgba(239, 68, 68, 0.35); background: var(--err-soft); }
+
+    /* Forms & Inputs */
+    .field { margin-bottom: 12px; }
+    .field:last-child { margin-bottom: 0; }
+    .field-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    @media (max-width: 520px) {
+      .field-grid { grid-template-columns: 1fr; }
+      .metrics-grid { grid-template-columns: 1fr 1fr; }
+    }
+    label.lbl {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-bottom: 5px;
+    }
+    input[type="text"],
+    input[type="number"],
+    input[type="password"],
+    select,
+    textarea {
+      width: 100%;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: var(--radius-sm);
+      padding: 9px 11px;
+      font-size: 13px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+    input:focus, select:focus, textarea:focus {
+      border-color: var(--accent);
+    }
+    textarea {
+      resize: vertical;
+      min-height: 64px;
+    }
+
+    /* Toggle Switch Row */
+    .switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 0;
+      border-bottom: 1px solid rgba(35, 51, 67, 0.6);
+    }
+    .switch-row:last-child { border-bottom: none; }
+    .switch-info strong {
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .switch-info span {
+      display: block;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+    .switch {
+      position: relative;
+      width: 44px;
+      height: 24px;
+      flex-shrink: 0;
+    }
+    .switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+    .slider {
+      position: absolute;
+      inset: 0;
+      cursor: pointer;
+      background: #243444;
+      border-radius: 999px;
+      transition: 0.18s;
+    }
+    .slider::before {
+      content: "";
+      position: absolute;
+      height: 18px;
+      width: 18px;
+      left: 3px;
+      top: 3px;
+      background: #fff;
+      border-radius: 50%;
+      transition: 0.18s;
+    }
+    .switch input:checked + .slider {
+      background: var(--accent);
+    }
+    .switch input:checked + .slider::before {
+      transform: translateX(20px);
+    }
+
+    /* Group Filter Bar & Node Cards */
+    .filter-scroll {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 6px;
+      margin-bottom: 10px;
+      scrollbar-width: none;
+    }
+    .filter-scroll::-webkit-scrollbar { display: none; }
+    .chip {
+      border: 1px solid var(--border);
+      background: var(--bg-input);
+      color: var(--text-muted);
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .chip.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: #5eead4;
+    }
+
+    .node-list {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .node-item {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .node-item.selected {
+      border-color: var(--accent);
+      background: linear-gradient(180deg, rgba(20, 184, 166, 0.08), var(--bg-card));
+    }
+    .node-main {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+    }
+    .node-title-wrap {
+      min-width: 0;
+      flex: 1;
+    }
+    .node-title-line {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin-bottom: 3px;
+    }
+    .node-name {
+      font-weight: 700;
+      font-size: 13.5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .node-endpoint {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      word-break: break-all;
+    }
+    .node-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding-top: 7px;
+      border-top: 1px solid rgba(35, 51, 67, 0.55);
+    }
+    .lat-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    /* Segmented Control & Pill Buttons (Simplified Edit Screen) */
+    .seg-control {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 3px;
+      gap: 3px;
+    }
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 12.5px;
+      font-weight: 700;
+      padding: 8px 6px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s;
+    }
+    .seg-btn.active {
+      background: var(--accent);
+      color: #041311;
+    }
+    .pill-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+    .pill-btn {
+      border: 1px solid var(--border-strong);
+      background: var(--bg-input);
+      color: var(--text-muted);
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: 0.15s;
+    }
+    .pill-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: #5eead4;
+    }
+    .port-hints {
+      display: flex;
+      gap: 5px;
+      margin-top: 5px;
+      flex-wrap: wrap;
+    }
+    .port-chip {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+    .port-chip:hover { color: var(--text); border-color: var(--accent); }
+
+    /* Floating Power Button (Start / Stop) */
+    .power-fab {
+      position: fixed;
+      right: 18px;
+      bottom: calc(var(--nav-h) + 16px);
+      z-index: 45;
+      height: 56px;
+      padding: 0 20px;
+      border-radius: 999px;
+      border: 1px solid rgba(20, 184, 166, 0.5);
+      background: #142430;
+      color: var(--text);
+      box-shadow: var(--shadow);
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 14px;
+      font-weight: 800;
+      cursor: pointer;
+      transition: transform 0.14s ease, background 0.2s ease, border-color 0.2s ease;
+    }
+    .power-fab:hover { transform: translateY(-2px); }
+    .power-fab:active { transform: scale(0.96); }
+    .power-fab.running {
+      background: var(--ok);
+      border-color: #4ade80;
+      color: #052010;
+    }
+    .power-fab.busy {
+      opacity: 0.75;
+      pointer-events: none;
+    }
+
+    /* 3-Tab Bottom Navigation Bar */
+    .bottom-nav {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: var(--nav-h);
+      z-index: 40;
+      background: rgba(14, 22, 30, 0.96);
+      backdrop-filter: blur(12px);
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: center;
+      padding-bottom: env(safe-area-inset-bottom);
+    }
+    .bottom-nav-inner {
+      width: 100%;
+      max-width: 520px;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+    }
+    .nav-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: color 0.15s ease;
+    }
+    .nav-btn svg {
+      width: 20px;
+      height: 20px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .nav-btn.active {
+      color: var(--accent);
+    }
+
+    /* Full-Screen / Sheet Modal (Edit Server & Logs/Config Viewer) */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 70;
+      background: rgba(4, 8, 12, 0.78);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: flex-end;
+      justify-content: center;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-sheet {
+      width: 100%;
+      max-width: 640px;
+      max-height: 92vh;
+      background: var(--bg);
+      border: 1px solid var(--border-strong);
+      border-radius: 18px 18px 0 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-shadow: var(--shadow);
+    }
+    @media (min-width: 660px) {
+      .modal-backdrop { align-items: center; padding: 18px; }
+      .modal-sheet { border-radius: 16px; max-height: 88vh; }
+    }
+    .modal-topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 13px 16px;
+      background: var(--bg-elev);
+      border-bottom: 1px solid var(--border);
+    }
+    .modal-topbar h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+    }
+    .modal-body {
+      padding: 14px 16px 22px;
+      overflow-y: auto;
+    }
+
+    pre.code-box {
+      background: #080d12;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 12px;
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: #cbd5e1;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      overflow-x: auto;
+      max-height: 58vh;
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* Credits Footer */
+    .credits-footer {
+      margin-top: 18px;
+      padding: 14px 12px;
+      border-top: 1px solid var(--border);
+      text-align: center;
+      font-size: 12px;
+      color: var(--text-muted);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+    }
+    .credit-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    /* Toast Notification */
+    .toast {
+      position: fixed;
+      top: 66px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 90;
+      background: #182635;
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      padding: 9px 16px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 600;
+      box-shadow: var(--shadow);
+      display: none;
+      max-width: 92vw;
+      text-align: center;
+    }
+    .toast.show { display: block; }
+    .toast.err { border-color: rgba(239, 68, 68, 0.55); color: #fecaca; }
+
+    .empty-box {
+      text-align: center;
+      padding: 24px 14px;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+    details.adv-details summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--text-muted);
+      padding: 6px 0;
+      user-select: none;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+
+  <!-- Sticky Header -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L3 7v6c0 5.25 3.75 9.75 9 11 5.25-1.25 9-5.75 9-11V7l-9-5z"/>
+            <path d="M9 12l2 2 4-4"/>
+          </svg>
+        </div>
+        <div>
+          <h1>eshopvpn</h1>
+          <span class="brand-sub" id="hdrVersion">OpenWrt TProxy · Xray-Core</span>
+        </div>
+      </div>
+      <div class="top-actions">
+        <div class="status-chip" id="hdrStatusChip">
+          <span class="status-dot"></span>
+          <span id="hdrStatusText">Stopped</span>
+        </div>
+        <button class="btn btn-sm" id="btnRefreshState" title="Refresh Status" onclick="loadState(true)">
+          &#8635;
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- Main Content -->
+  <main class="container">
+
+    <!-- ==================== TAB 1: HOME ==================== -->
+    <section id="tab-home" class="tab-pane active">
+      <div class="card hero-card">
+        <div class="hero-top">
+          <div>
+            <span class="card-sub">TUNNEL STATUS</span>
+            <div class="hero-state" id="homeStateTitle">Disconnected</div>
+            <div class="hero-meta" id="homeStateMeta">Tap the Power button to start transparent proxy</div>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-sm" id="btnOpenLogs" onclick="openViewerModal('logs')">Logs (50)</button>
+            <button class="btn btn-sm" id="btnOpenConfig" onclick="openViewerModal('config')">Config JSON</button>
+          </div>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric-box">
+            <span class="metric-label">Mode</span>
+            <span class="metric-val" id="metricMode">nftables TProxy</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">DPI Fragment</span>
+            <span class="metric-val" id="metricFragment">Off</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">Ports (TP / SOCKS / HTTP)</span>
+            <span class="metric-val" id="metricPorts">12345 / 10808 / 10809</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Active Server Card -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Active Server</h2>
+          <button class="btn btn-sm" id="btnHomeSwitchServer" onclick="switchTab('configs')">Change Server</button>
+        </div>
+        <div id="homeActiveServerBox">
+          <div class="empty-box">No server configured yet. Go to <strong>Configs</strong> to paste a link or add a server.</div>
+        </div>
+      </div>
+
+      <footer class="credits-footer">
+        <span>Powered by <strong>eshopvpn</strong></span>
+        <a class="credit-link" href="https://t.me/aass554411" target="_blank" rel="noopener noreferrer">Dev @aass554411</a>
+        <a class="credit-link" href="https://t.me/eshop_2" target="_blank" rel="noopener noreferrer">Channel t.me/eshop_2</a>
+      </footer>
+    </section>
+
+    <!-- ==================== TAB 2: CONFIGS ==================== -->
+    <section id="tab-configs" class="tab-pane">
+      <!-- Quick Import Bar -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Add Link or Subscription</h2>
+          <button class="btn btn-sm btn-primary" id="btnNewManualServer" onclick="openEditModal('')">+ Manual Server</button>
+        </div>
+        <div class="field">
+          <textarea id="importInput" rows="2" placeholder="Paste vless://, vmess://, trojan://, ss://, wireguard://, Base64, or https:// subscription URL..."></textarea>
+        </div>
+        <div class="btn-row" style="justify-content: space-between; align-items: center;">
+          <input type="text" id="importName" placeholder="Optional group / remark name" style="max-width: 220px;">
+          <button class="btn btn-primary" id="btnImportSubmit" onclick="submitImport()">Import</button>
+        </div>
+      </div>
+
+      <!-- Filter Chips & Bulk Actions -->
+      <div class="card">
+        <div class="card-header" style="flex-wrap: wrap;">
+          <h2 class="card-title">Servers (<span id="nodeCountLabel">0</span>)</h2>
+          <div class="btn-row">
+            <button class="btn btn-sm" id="btnPingGroup" onclick="pingCurrentGroup()">TCP Ping All</button>
+            <button class="btn btn-sm" id="btnUpdateSubs" onclick="refreshSubscriptions('')">Update Subs</button>
+          </div>
+        </div>
+
+        <div class="filter-scroll" id="subFilterBar"></div>
+        <div id="subManageBar" class="hidden" style="margin-bottom: 10px;"></div>
+
+        <div id="nodeListContainer" class="node-list"></div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: SETTINGS ==================== -->
+    <section id="tab-settings" class="tab-pane">
+      <!-- DPI & CDN Bypass -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">CDN / Bug-Host &amp; DPI Bypass</h2>
+        </div>
+
+        <div class="switch-row">
+          <div class="switch-info">
+            <strong>TLS Fragment (Bypass ISP SNI DPI)</strong>
+            <span>Splits TLS ClientHello packets so ISP firewalls cannot drop handshake</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="setEnableFragment" onchange="toggleFragmentFields()">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div id="fragmentFieldsWrap" style="margin-top: 12px;">
+          <div class="field-grid">
+            <div class="field">
+              <label class="lbl" for="setFragPackets">Fragment Packets</label>
+              <select id="setFragPackets">
+                <option value="tlshello">tlshello (Recommended)</option>
+                <option value="1-3">1-3 (First TCP segments)</option>
+                <option value="1-5">1-5</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="lbl" for="setFragLength">Length (bytes)</label>
+              <input type="text" id="setFragLength" placeholder="10-20">
+            </div>
+          </div>
+          <div class="field" style="margin-top: 8px;">
+            <label class="lbl" for="setFragInterval">Interval (ms)</label>
+            <input type="text" id="setFragInterval" placeholder="10-20">
+          </div>
+        </div>
+      </div>
+
+      <!-- Transparent Proxy & Core Service -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Transparent Proxy &amp; Ports</h2>
+        </div>
+
+        <div class="switch-row">
+          <div class="switch-info">
+            <strong>Enable nftables TProxy</strong>
+            <span>Zero-copy LAN TCP &amp; UDP transparent proxy (OpenWrt fw4)</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="setEnableTProxy">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="switch-row">
+          <div class="switch-info">
+            <strong>Auto-Start on Boot</strong>
+            <span>Connect active server automatically when router starts</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="setAutoStart">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="switch-row">
+          <div class="switch-info">
+            <strong>Allow LAN SOCKS5 / HTTP Access</strong>
+            <span>Bind SOCKS5 &amp; HTTP proxy ports on 0.0.0.0 for LAN clients</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="setLANAccess">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="field-grid" style="margin-top: 12px;">
+          <div class="field">
+            <label class="lbl" for="setTProxyPort">TProxy Port</label>
+            <input type="number" id="setTProxyPort" min="1" max="65535">
+          </div>
+          <div class="field">
+            <label class="lbl" for="setFWMark">Outbound FWMark</label>
+            <input type="number" id="setFWMark" min="1" max="65535">
+          </div>
+          <div class="field">
+            <label class="lbl" for="setSocksPort">SOCKS5 Port</label>
+            <input type="number" id="setSocksPort" min="1" max="65535">
+          </div>
+          <div class="field">
+            <label class="lbl" for="setHTTPPort">HTTP Proxy Port</label>
+            <input type="number" id="setHTTPPort" min="0" max="65535">
+          </div>
+        </div>
+
+        <details class="adv-details" style="margin-top: 12px;">
+          <summary>Advanced Paths, Routing &amp; Web Password</summary>
+          <div style="margin-top: 10px;">
+            <div class="field-grid">
+              <div class="field">
+                <label class="lbl" for="setListenAddr">Web UI Listen Address (auto-fallbacks 2018-2099)</label>
+                <input type="text" id="setListenAddr" placeholder="0.0.0.0:2017">
+              </div>
+              <div class="field">
+                <label class="lbl" for="setLogLevel">Xray Log Level</label>
+                <select id="setLogLevel">
+                  <option value="warning">warning (Low RAM)</option>
+                  <option value="error">error</option>
+                  <option value="none">none</option>
+                  <option value="info">info</option>
+                </select>
+              </div>
+              <div class="field">
+                <label class="lbl" for="setXrayBin">Xray Binary Path</label>
+                <input type="text" id="setXrayBin">
+              </div>
+              <div class="field">
+                <label class="lbl" for="setAutoUpdateMins">Sub Auto-Update (minutes, 0=off)</label>
+                <input type="number" id="setAutoUpdateMins" min="0">
+              </div>
+            </div>
+
+            <div class="field-grid" style="margin-top: 10px;">
+              <div class="field">
+                <label class="lbl" for="setAuthUser">Web Auth Username</label>
+                <input type="text" id="setAuthUser" placeholder="admin">
+              </div>
+              <div class="field">
+                <label class="lbl" for="setNewPass">New Web Password (leave blank to keep)</label>
+                <input type="password" id="setNewPass" placeholder="Optional password">
+              </div>
+            </div>
+            <div class="field" style="margin-top: 6px;">
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted);cursor:pointer;">
+                <input type="checkbox" id="setClearPass"> Remove existing Web UI password
+              </label>
+            </div>
+
+            <div class="field" style="margin-top: 10px;">
+              <label class="lbl" for="setDirectDomains">Optional Direct Domains (one per line, no geo-files loaded by default)</label>
+              <textarea id="setDirectDomains" rows="2" placeholder="domain:example.iq"></textarea>
+            </div>
+            <div class="field">
+              <label class="lbl" for="setBlockDomains">Optional Blocked Domains (one per line)</label>
+              <textarea id="setBlockDomains" rows="2" placeholder="domain:doubleclick.net"></textarea>
+            </div>
+          </div>
+        </details>
+
+        <div style="margin-top: 14px;">
+          <button class="btn btn-primary" id="btnSaveSettings" style="width: 100%; padding: 11px;" onclick="saveSettings()">Save Settings</button>
+        </div>
+      </div>
+
+      <!-- Developer Credits Card -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">About eshopvpn</h2>
+          <span class="badge" id="aboutActivePort">Port :2017</span>
+        </div>
+        <p style="margin: 0 0 12px; font-size: 12.5px; color: var(--text-muted);">
+          Ultra-lightweight OpenWrt Xray-Core &amp; nftables TProxy manager engineered for maximum speed, lowest latency, and &lt;64MB RAM routers.
+        </p>
+        <div class="btn-row">
+          <a class="btn btn-sm" href="https://t.me/aass554411" target="_blank" rel="noopener noreferrer">
+            Developer: @aass554411
+          </a>
+          <a class="btn btn-sm" href="https://t.me/eshop_2" target="_blank" rel="noopener noreferrer">
+            Telegram Channel: t.me/eshop_2
+          </a>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Floating One-Tap Power Button -->
+  <button class="power-fab" id="fabPower" onclick="togglePower()" title="Start or Stop Tunnel">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
+      <line x1="12" y1="2" x2="12" y2="12"/>
+    </svg>
+    <span id="fabPowerLabel">START</span>
+  </button>
+
+  <!-- 3-Tab Bottom Navigation Bar -->
+  <nav class="bottom-nav" aria-label="Primary Navigation">
+    <div class="bottom-nav-inner">
+      <button class="nav-btn active" id="navBtnHome" onclick="switchTab('home')">
+        <svg viewBox="0 0 24 24"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6h-5v6H4a1 1 0 0 1-1-1z"/></svg>
+        <span>Home</span>
+      </button>
+      <button class="nav-btn" id="navBtnConfigs" onclick="switchTab('configs')">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><line x1="7" y1="7" x2="7.01" y2="7"/><line x1="7" y1="17" x2="7.01" y2="17"/></svg>
+        <span>Configs</span>
+      </button>
+      <button class="nav-btn" id="navBtnSettings" onclick="switchTab('settings')">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>Settings</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- ==================== SIMPLIFIED SERVER EDIT SCREEN MODAL ==================== -->
+  <div class="modal-backdrop" id="editModal">
+    <div class="modal-sheet">
+      <div class="modal-topbar">
+        <button class="btn btn-sm" onclick="closeEditModal()">Cancel</button>
+        <h2 id="editModalTitle">Edit Server</h2>
+        <button class="btn btn-sm btn-primary" id="btnSaveNode" onclick="saveEditedNode()">Save</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="editId">
+
+        <!-- Card 1: Basic -->
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Basic</h3>
+          </div>
+
+          <div class="field-grid">
+            <div class="field">
+              <label class="lbl" for="editProtocol">Protocol</label>
+              <select id="editProtocol" onchange="syncEditFormVisibility()">
+                <option value="vless">VLESS</option>
+                <option value="vmess">VMess</option>
+                <option value="trojan">Trojan</option>
+                <option value="shadowsocks">Shadowsocks</option>
+                <option value="wireguard">WireGuard</option>
+                <option value="socks">SOCKS5</option>
+                <option value="http">HTTP</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="lbl" for="editRemarks">Remarks</label>
+              <input type="text" id="editRemarks" placeholder="My Fast Server">
+            </div>
+          </div>
+
+          <div class="field-grid">
+            <div class="field">
+              <label class="lbl" for="editAddress">Address (Clean IP / Bug Host)</label>
+              <input type="text" id="editAddress" placeholder="104.16.1.1 or bug.host.com">
+            </div>
+            <div class="field">
+              <label class="lbl" for="editPort">Port</label>
+              <input type="number" id="editPort" min="1" max="65535" placeholder="443">
+              <div class="port-hints">
+                <span class="port-chip" onclick="setEditPort(80)">80</span>
+                <span class="port-chip" onclick="setEditPort(443)">443</span>
+                <span class="port-chip" onclick="setEditPort(8080)">8080</span>
+                <span class="port-chip" onclick="setEditPort(8443)">8443</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="lbl" id="lblEditCredential" for="editCredential">ID / Password / Key</label>
+            <input type="text" id="editCredential" placeholder="UUID, password, or private key">
+          </div>
+
+          <div class="field hidden" id="wrapEditSSMethod">
+            <label class="lbl" for="editMethod">Cipher Method</label>
+            <select id="editMethod">
+              <option value="chacha20-ietf-poly1305">chacha20-ietf-poly1305</option>
+              <option value="aes-256-gcm">aes-256-gcm</option>
+              <option value="aes-128-gcm">aes-128-gcm</option>
+              <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm</option>
+              <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm</option>
+              <option value="2022-blake3-chacha20-poly1305">2022-blake3-chacha20-poly1305</option>
+              <option value="none">none</option>
+            </select>
+          </div>
+
+          <div class="field hidden" id="wrapEditWGPeer">
+            <label class="lbl" for="editPeerPubKey">WireGuard Peer Public Key</label>
+            <input type="text" id="editPeerPubKey" placeholder="Server x25519 Public Key">
+          </div>
+
+          <div class="field" id="wrapEditFlow">
+            <label class="lbl" for="editFlow">Flow (Optional)</label>
+            <select id="editFlow">
+              <option value="">None</option>
+              <option value="xtls-rprx-vision">xtls-rprx-vision</option>
+              <option value="xtls-rprx-vision-udp443">xtls-rprx-vision-udp443</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Card 2: Transport -->
+        <div class="card" id="cardEditTransport">
+          <div class="card-header">
+            <h3 class="card-title">Transport</h3>
+          </div>
+
+          <div class="field">
+            <label class="lbl" for="editNetwork">Network</label>
+            <select id="editNetwork" onchange="syncEditFormVisibility()">
+              <option value="ws">ws (WebSocket)</option>
+              <option value="tcp">tcp (Raw / Vision)</option>
+              <option value="grpc">grpc</option>
+              <option value="httpupgrade">httpupgrade</option>
+              <option value="xhttp">xhttp (SplitHTTP)</option>
+            </select>
+          </div>
+
+          <div class="field-grid">
+            <div class="field">
+              <label class="lbl" for="editHost">Host</label>
+              <input type="text" id="editHost" placeholder="cdn.yourdomain.com">
+            </div>
+            <div class="field">
+              <label class="lbl" id="lblEditPath" for="editPath">Path</label>
+              <input type="text" id="editPath" placeholder="/">
+            </div>
+          </div>
+        </div>
+
+        <!-- Card 3: Security (None | TLS | Reality) -->
+        <div class="card" id="cardEditSecurity">
+          <div class="card-header">
+            <h3 class="card-title">Security</h3>
+          </div>
+
+          <div class="field">
+            <div class="seg-control" role="tablist" aria-label="Security Mode">
+              <button type="button" class="seg-btn" id="segSecNone" onclick="setEditSecurity('none')">None (Off)</button>
+              <button type="button" class="seg-btn active" id="segSecTLS" onclick="setEditSecurity('tls')">TLS (On)</button>
+              <button type="button" class="seg-btn" id="segSecReality" onclick="setEditSecurity('reality')">Reality</button>
+            </div>
+          </div>
+
+          <div id="wrapSecurityFields">
+            <div class="field-grid">
+              <div class="field">
+                <label class="lbl" for="editSNI">SNI</label>
+                <input type="text" id="editSNI" placeholder="cdn.yourdomain.com">
+              </div>
+              <div class="field">
+                <label class="lbl" for="editFingerprint">Fingerprint</label>
+                <select id="editFingerprint">
+                  <option value="chrome">chrome</option>
+                  <option value="safari">safari</option>
+                  <option value="firefox">firefox</option>
+                  <option value="random">random</option>
+                  <option value="none">none</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- TLS-only controls -->
+            <div id="wrapTLSOnlyFields">
+              <div class="field" style="margin-top: 8px;">
+                <label class="lbl">ALPN</label>
+                <div class="pill-group" id="alpnPillGroup">
+                  <button type="button" class="pill-btn" data-alpn="h3" onclick="toggleAlpnPill(this)">h3</button>
+                  <button type="button" class="pill-btn" data-alpn="h2" onclick="toggleAlpnPill(this)">h2</button>
+                  <button type="button" class="pill-btn" data-alpn="http/1.1" onclick="toggleAlpnPill(this)">http/1.1</button>
+                </div>
+              </div>
+
+              <div class="switch-row" style="margin-top: 6px; padding-bottom: 0;">
+                <div class="switch-info">
+                  <strong>Allow Insecure</strong>
+                  <span>Skip TLS certificate verification (needed for some bug-hosts)</span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="editAllowInsecure">
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <!-- Reality-only controls -->
+            <div id="wrapRealityOnlyFields" class="hidden" style="margin-top: 8px;">
+              <div class="field-grid">
+                <div class="field">
+                  <label class="lbl" for="editRealityPubKey">Public Key (pbk)</label>
+                  <input type="text" id="editRealityPubKey" placeholder="Reality x25519 Public Key">
+                </div>
+                <div class="field">
+                  <label class="lbl" for="editRealityShortID">Short ID (sid)</label>
+                  <input type="text" id="editRealityShortID" placeholder="Optional hex shortId">
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== LOGS & CONFIG VIEWER MODAL ==================== -->
+  <div class="modal-backdrop" id="viewerModal">
+    <div class="modal-sheet">
+      <div class="modal-topbar">
+        <button class="btn btn-sm" onclick="closeViewerModal()">Close</button>
+        <h2 id="viewerModalTitle">Xray Logs</h2>
+        <div class="btn-row" id="viewerActions"></div>
+      </div>
+      <div class="modal-body">
+        <pre class="code-box" id="viewerContent">Loading...</pre>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // Global in-memory UI state (Strictly On-Demand HTTP Fetch — Zero idle timers or WebSockets)
+    var appState = {
+      status: { running: false },
+      active_port: 2017,
+      active_node_id: '',
+      settings: {},
+      subscriptions: [],
+      nodes: []
+    };
+    var currentFilter = 'all';
+    var editSecurityMode = 'tls';
+    var toastTimer = null;
+
+    function showToast(msg, isErr) {
+      var el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = 'toast show' + (isErr ? ' err' : '');
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(function() {
+        el.className = 'toast';
+      }, 3200);
+    }
+
+    function escapeHTML(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    async function apiJSON(path, opts) {
+      var res = await fetch(path, opts || {});
+      var data = {};
+      try { data = await res.json(); } catch (_) {}
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }
+      return data;
+    }
+
+    function switchTab(tab) {
+      var tabs = ['home', 'configs', 'settings'];
+      for (var i = 0; i < tabs.length; i++) {
+        var t = tabs[i];
+        document.getElementById('tab-' + t).classList.toggle('active', t === tab);
+        var btnId = 'navBtn' + t.charAt(0).toUpperCase() + t.slice(1);
+        document.getElementById(btnId).classList.toggle('active', t === tab);
+      }
+    }
+
+    async function loadState(notify) {
+      try {
+        var data = await apiJSON('/api/state');
+        appState = data;
+        renderAll();
+        if (notify) showToast('Status refreshed');
+      } catch (err) {
+        showToast('Failed loading state: ' + err.message, true);
+      }
+    }
+
+    function badgeClassFor(badge) {
+      var b = String(badge || '').toUpperCase();
+      if (b === 'VMESS') return 'badge badge-vmess';
+      if (b === 'TROJAN') return 'badge badge-trojan';
+      if (b.indexOf('SS') === 0) return 'badge badge-ss';
+      if (b === 'WG') return 'badge badge-wg';
+      return 'badge';
+    }
+
+    function renderLatencyPill(label, ms) {
+      if (!ms || ms === 0) {
+        return '<span class="lat-pill">' + label + ': --</span>';
+      }
+      if (ms < 0) {
+        return '<span class="lat-pill bad">' + label + ': Fail</span>';
+      }
+      var cls = ms < 180 ? 'good' : (ms < 420 ? 'warn' : 'bad');
+      return '<span class="lat-pill ' + cls + '">' + label + ': ' + ms + ' ms</span>';
+    }
+
+    function findActiveNode() {
+      var nodes = appState.nodes || [];
+      for (var i = 0; i < nodes.length; i++) {
+        if (nodes[i].id === appState.active_node_id) return nodes[i];
+      }
+      return null;
+    }
+
+    function renderAll() {
+      var st = appState.status || {};
+      var s = appState.settings || {};
+      var running = !!st.running;
+
+      // Top Header & Floating Power Button
+      var chip = document.getElementById('hdrStatusChip');
+      chip.className = 'status-chip' + (running ? ' online' : '');
+      document.getElementById('hdrStatusText').textContent = running ? 'Connected' : 'Stopped';
+      document.getElementById('hdrVersion').textContent =
+        'Xray ' + (st.xray_version || 'not found') + ' · UI :' + (appState.active_port || 2017);
+
+      var fab = document.getElementById('fabPower');
+      fab.classList.toggle('running', running);
+      document.getElementById('fabPowerLabel').textContent = running ? 'STOP' : 'START';
+
+      // Home Hero
+      var stateTitle = document.getElementById('homeStateTitle');
+      stateTitle.textContent = running ? 'Connected & Routing' : 'Disconnected';
+      stateTitle.className = 'hero-state' + (running ? ' running' : '');
+
+      var metaText = running
+        ? ('PID ' + st.pid + (st.tproxy_active ? ' · LAN TProxy Active' : ' · Local Proxy Mode'))
+        : (st.last_error ? ('Last error: ' + st.last_error) : 'Ready — tap START to enable tunnel');
+      document.getElementById('homeStateMeta').textContent = metaText;
+
+      document.getElementById('metricMode').textContent = s.enable_tproxy ? 'nftables TProxy' : 'SOCKS5 / HTTP';
+      document.getElementById('metricFragment').textContent = s.enable_fragment
+        ? ('ON (' + (s.fragment_length || '10-20') + 'B)')
+        : 'Off';
+      document.getElementById('metricPorts').textContent =
+        (s.tproxy_port || 12345) + ' / ' + (s.socks_port || 10808) + ' / ' + (s.http_port || 0);
+
+      // Home Active Server Box
+      var active = findActiveNode();
+      var homeBox = document.getElementById('homeActiveServerBox');
+      if (!active) {
+        homeBox.innerHTML = '<div class="empty-box">No server selected. Open <strong>Configs</strong> to import a link or create a server.</div>';
+      } else {
+        homeBox.innerHTML =
+          '<div class="node-item selected" style="margin:0;">' +
+            '<div class="node-main" onclick="openEditModal(\'' + escapeHTML(active.id) + '\')">' +
+              '<div class="node-title-wrap">' +
+                '<div class="node-title-line">' +
+                  '<span class="' + badgeClassFor(active.badge) + '">' + escapeHTML(active.badge) + '</span>' +
+                  '<span class="node-name">' + escapeHTML(active.name) + '</span>' +
+                '</div>' +
+                '<div class="node-endpoint">' + escapeHTML(active.address) + ':' + active.port +
+                  ' · ' + escapeHTML(active.net || 'tcp') + ' · ' + escapeHTML(active.tls || 'none') + '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="node-footer">' +
+              '<div class="lat-group">' +
+                renderLatencyPill('TCP', active.latency_ms) +
+                renderLatencyPill('HTTP 204', active.real_latency_ms) +
+              '</div>' +
+              '<div class="btn-row">' +
+                '<button class="btn btn-sm" onclick="pingSingleNode(\'' + escapeHTML(active.id) + '\', this)">TCP Ping</button>' +
+                '<button class="btn btn-sm btn-primary" onclick="realPingNode(\'' + escapeHTML(active.id) + '\', this)">Real Delay (204)</button>' +
+                '<button class="btn btn-sm" onclick="openEditModal(\'' + escapeHTML(active.id) + '\')">Edit</button>' +
+              '</div>' +
+            '</div>' +
+          '</div>';
+      }
+
+      renderConfigsTab();
+      populateSettingsForm(s);
+    }
+
+    function renderConfigsTab() {
+      var subs = appState.subscriptions || [];
+      var nodes = appState.nodes || [];
+
+      // Validate currentFilter
+      if (currentFilter !== 'all' && currentFilter !== 'manual') {
+        var foundSub = false;
+        for (var i = 0; i < subs.length; i++) {
+          if (subs[i].id === currentFilter) { foundSub = true; break; }
+        }
+        if (!foundSub) currentFilter = 'all';
+      }
+
+      // Filter chips
+      var barHTML = '<button class="chip' + (currentFilter === 'all' ? ' active' : '') + '" onclick="setGroupFilter(\'all\')">All (' + nodes.length + ')</button>';
+      var manualCount = 0;
+      for (var j = 0; j < nodes.length; j++) {
+        if (!nodes[j].sub_id || nodes[j].sub_id === 'manual') manualCount++;
+      }
+      barHTML += '<button class="chip' + (currentFilter === 'manual' ? ' active' : '') + '" onclick="setGroupFilter(\'manual\')">Manual (' + manualCount + ')</button>';
+      for (var k = 0; k < subs.length; k++) {
+        var sub = subs[k];
+        barHTML += '<button class="chip' + (currentFilter === sub.id ? ' active' : '') + '" onclick="setGroupFilter(\'' + escapeHTML(sub.id) + '\')">' +
+          escapeHTML(sub.name) + ' (' + (sub.node_count || 0) + ')</button>';
+      }
+      document.getElementById('subFilterBar').innerHTML = barHTML;
+
+      // Subscription management strip when a subscription tab is selected
+      var subBar = document.getElementById('subManageBar');
+      var activeSubObj = null;
+      for (var m = 0; m < subs.length; m++) {
+        if (subs[m].id === currentFilter) { activeSubObj = subs[m]; break; }
+      }
+      if (activeSubObj) {
+        subBar.className = '';
+        subBar.innerHTML =
+          '<div class="btn-row" style="justify-content:space-between;align-items:center;background:var(--bg-input);padding:8px 10px;border-radius:10px;border:1px solid var(--border);">' +
+            '<span style="font-size:12px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Sub: <strong>' + escapeHTML(activeSubObj.name) + '</strong></span>' +
+            '<div class="btn-row">' +
+              '<button class="btn btn-sm" onclick="refreshSubscriptions(\'' + escapeHTML(activeSubObj.id) + '\')">Refresh</button>' +
+              '<button class="btn btn-sm btn-danger" onclick="deleteSubscription(\'' + escapeHTML(activeSubObj.id) + '\')">Delete Sub</button>' +
+            '</div>' +
+          '</div>';
+      } else {
+        subBar.className = 'hidden';
+        subBar.innerHTML = '';
+      }
+
+      // Filtered nodes
+      var filtered = [];
+      for (var n = 0; n < nodes.length; n++) {
+        var item = nodes[n];
+        var g = item.sub_id || 'manual';
+        if (currentFilter === 'all' || g === currentFilter) {
+          filtered.push(item);
+        }
+      }
+      document.getElementById('nodeCountLabel').textContent = String(filtered.length);
+
+      var listEl = document.getElementById('nodeListContainer');
+      if (filtered.length === 0) {
+        listEl.innerHTML = '<div class="empty-box">No servers in this group. Paste a link above or tap <strong>+ Manual Server</strong>.</div>';
+        return;
+      }
+
+      var html = '';
+      for (var idx = 0; idx < filtered.length; idx++) {
+        var nd = filtered[idx];
+        var isSel = nd.id === appState.active_node_id;
+        html +=
+          '<div class="node-item' + (isSel ? ' selected' : '') + '">' +
+            '<div class="node-main" onclick="selectNode(\'' + escapeHTML(nd.id) + '\')">' +
+              '<div class="node-title-wrap">' +
+                '<div class="node-title-line">' +
+                  '<span class="' + badgeClassFor(nd.badge) + '">' + escapeHTML(nd.badge) + '</span>' +
+                  '<span class="node-name">' + escapeHTML(nd.name) + '</span>' +
+                '</div>' +
+                '<div class="node-endpoint">' + escapeHTML(nd.address) + ':' + nd.port +
+                  ' · ' + escapeHTML(nd.net || 'tcp') + ' · ' + escapeHTML(nd.tls || 'none') + '</div>' +
+              '</div>' +
+              '<div>' +
+                (isSel ? '<span class="badge">ACTIVE</span>' : '<button class="btn btn-sm" onclick="event.stopPropagation();selectNode(\'' + escapeHTML(nd.id) + '\')">Use</button>') +
+              '</div>' +
+            '</div>' +
+            '<div class="node-footer">' +
+              '<div class="lat-group">' +
+                renderLatencyPill('TCP', nd.latency_ms) +
+                renderLatencyPill('204', nd.real_latency_ms) +
+              '</div>' +
+              '<div class="btn-row">' +
+                '<button class="btn btn-sm" onclick="pingSingleNode(\'' + escapeHTML(nd.id) + '\', this)">TCP</button>' +
+                '<button class="btn btn-sm" onclick="realPingNode(\'' + escapeHTML(nd.id) + '\', this)">HTTP 204</button>' +
+                '<button class="btn btn-sm" onclick="openEditModal(\'' + escapeHTML(nd.id) + '\')">Edit</button>' +
+                '<button class="btn btn-sm btn-danger" onclick="deleteNode(\'' + escapeHTML(nd.id) + '\')">Del</button>' +
+              '</div>' +
+            '</div>' +
+          '</div>';
+      }
+      listEl.innerHTML = html;
+    }
+
+    function setGroupFilter(f) {
+      currentFilter = f;
+      renderConfigsTab();
+    }
+
+    // ==================== POWER & ACTIONS ====================
+
+    async function togglePower() {
+      var fab = document.getElementById('fabPower');
+      fab.classList.add('busy');
+      var running = !!(appState.status && appState.status.running);
+      var action = running ? 'stop' : 'start';
+      try {
+        await apiJSON('/api/service', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: action })
+        });
+        await loadState(false);
+        showToast(action === 'start' ? 'eshopvpn tunnel started' : 'Tunnel stopped');
+      } catch (err) {
+        await loadState(false);
+        showToast(err.message, true);
+      } finally {
+        fab.classList.remove('busy');
+      }
+    }
+
+    async function submitImport() {
+      var inputEl = document.getElementById('importInput');
+      var nameEl = document.getElementById('importName');
+      var val = inputEl.value.trim();
+      if (!val) {
+        showToast('Paste a share link or subscription URL first', true);
+        return;
+      }
+      var btn = document.getElementById('btnImportSubmit');
+      btn.disabled = true;
+      try {
+        var res = await apiJSON('/api/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ input: val, name: nameEl.value.trim() })
+        });
+        inputEl.value = '';
+        nameEl.value = '';
+        await loadState(false);
+        showToast('Imported ' + res.added + ' server(s)');
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function selectNode(id) {
+      try {
+        var res = await apiJSON('/api/nodes/select', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: id })
+        });
+        await loadState(false);
+        if (res.restart_error) {
+          showToast('Selected, but restart failed: ' + res.restart_error, true);
+        } else {
+          showToast('Active server updated');
+        }
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function pingSingleNode(id, btn) {
+      if (btn) btn.disabled = true;
+      try {
+        var res = await apiJSON('/api/nodes/ping', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: id })
+        });
+        var ms = res.results ? res.results[id] : -1;
+        await loadState(false);
+        showToast(ms > 0 ? ('TCP Ping: ' + ms + ' ms') : 'TCP Ping timed out', ms <= 0);
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function pingCurrentGroup() {
+      var btn = document.getElementById('btnPingGroup');
+      btn.disabled = true;
+      var payload = {};
+      if (currentFilter !== 'all') payload.sub_id = currentFilter;
+      try {
+        await apiJSON('/api/nodes/ping', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        await loadState(false);
+        showToast('TCP Ping completed');
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function realPingNode(id, btn) {
+      var origText = btn ? btn.textContent : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Testing...';
+      }
+      try {
+        var res = await fetch('/api/nodes/realping', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: id })
+        });
+        var data = await res.json();
+        await loadState(false);
+        if (data.ok && data.ms > 0) {
+          showToast('Real HTTP 204 Delay: ' + data.ms + ' ms');
+        } else {
+          showToast('Real HTTP 204 Failed: ' + (data.error || 'Unreachable'), true);
+        }
+      } catch (err) {
+        showToast('Real delay test error: ' + err.message, true);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
+      }
+    }
+
+    async function deleteNode(id) {
+      try {
+        await apiJSON('/api/nodes?id=' + encodeURIComponent(id), { method: 'DELETE' });
+        await loadState(false);
+        showToast('Server deleted');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function refreshSubscriptions(id) {
+      var btn = document.getElementById('btnUpdateSubs');
+      if (btn) btn.disabled = true;
+      try {
+        var res = await apiJSON('/api/subscriptions/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: id || '' })
+        });
+        await loadState(false);
+        showToast('Updated ' + res.updated + ' subscription(s)');
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function deleteSubscription(id) {
+      try {
+        await apiJSON('/api/subscriptions?id=' + encodeURIComponent(id), { method: 'DELETE' });
+        currentFilter = 'all';
+        await loadState(false);
+        showToast('Subscription removed');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    // ==================== SIMPLIFIED SERVER EDIT SCREEN ====================
+
+    function setEditPort(p) {
+      document.getElementById('editPort').value = p;
+      if (p === 80 || p === 8080) {
+        setEditSecurity('none');
+      } else if (p === 443 || p === 8443) {
+        if (editSecurityMode === 'none') setEditSecurity('tls');
+      }
+    }
+
+    function setEditSecurity(mode) {
+      editSecurityMode = mode;
+      document.getElementById('segSecNone').classList.toggle('active', mode === 'none');
+      document.getElementById('segSecTLS').classList.toggle('active', mode === 'tls');
+      document.getElementById('segSecReality').classList.toggle('active', mode === 'reality');
+
+      var wrapAll = document.getElementById('wrapSecurityFields');
+      var wrapTLS = document.getElementById('wrapTLSOnlyFields');
+      var wrapReality = document.getElementById('wrapRealityOnlyFields');
+
+      if (mode === 'none') {
+        wrapAll.classList.add('hidden');
+      } else {
+        wrapAll.classList.remove('hidden');
+        wrapTLS.classList.toggle('hidden', mode !== 'tls');
+        wrapReality.classList.toggle('hidden', mode !== 'reality');
+      }
+    }
+
+    function toggleAlpnPill(btn) {
+      btn.classList.toggle('active');
+    }
+
+    function getSelectedAlpns() {
+      var btns = document.querySelectorAll('#alpnPillGroup .pill-btn.active');
+      var out = [];
+      for (var i = 0; i < btns.length; i++) {
+        out.push(btns[i].getAttribute('data-alpn'));
+      }
+      return out;
+    }
+
+    function setSelectedAlpns(list) {
+      var set = {};
+      if (Array.isArray(list)) {
+        for (var i = 0; i < list.length; i++) set[list[i]] = true;
+      }
+      var btns = document.querySelectorAll('#alpnPillGroup .pill-btn');
+      for (var j = 0; j < btns.length; j++) {
+        var key = btns[j].getAttribute('data-alpn');
+        btns[j].classList.toggle('active', !!set[key]);
+      }
+    }
+
+    function syncEditFormVisibility() {
+      var proto = document.getElementById('editProtocol').value;
+      var net = document.getElementById('editNetwork').value;
+
+      var lblCred = document.getElementById('lblEditCredential');
+      if (proto === 'vless' || proto === 'vmess') lblCred.textContent = 'UUID (ID)';
+      else if (proto === 'wireguard') lblCred.textContent = 'Private Key';
+      else lblCred.textContent = 'Password / Key';
+
+      document.getElementById('wrapEditFlow').classList.toggle('hidden', proto !== 'vless');
+      document.getElementById('wrapEditSSMethod').classList.toggle('hidden', proto !== 'shadowsocks');
+      document.getElementById('wrapEditWGPeer').classList.toggle('hidden', proto !== 'wireguard');
+
+      var isWG = (proto === 'wireguard');
+      document.getElementById('cardEditTransport').classList.toggle('hidden', isWG);
+      document.getElementById('cardEditSecurity').classList.toggle('hidden', isWG);
+
+      document.getElementById('lblEditPath').textContent = (net === 'grpc') ? 'Service Name' : 'Path';
+    }
+
+    async function openEditModal(nodeId) {
+      try {
+        var url = '/api/nodes/edit' + (nodeId ? ('?id=' + encodeURIComponent(nodeId)) : '');
+        var res = await apiJSON(url);
+        var sp = res.spec || {};
+
+        document.getElementById('editModalTitle').textContent = nodeId ? 'Edit Server' : 'New Server';
+        document.getElementById('editId').value = sp.id || '';
+        document.getElementById('editProtocol').value = sp.protocol || 'vless';
+        document.getElementById('editRemarks').value = sp.remarks || '';
+        document.getElementById('editAddress').value = sp.address || '';
+        document.getElementById('editPort').value = sp.port || 443;
+        document.getElementById('editCredential').value = sp.credential || '';
+        document.getElementById('editMethod').value = sp.method || 'chacha20-ietf-poly1305';
+        document.getElementById('editPeerPubKey').value = sp.peer_public_key || '';
+        document.getElementById('editFlow').value = sp.flow || '';
+
+        var netVal = sp.network || 'ws';
+        var netSel = document.getElementById('editNetwork');
+        if (['ws', 'tcp', 'grpc', 'httpupgrade', 'xhttp'].indexOf(netVal) === -1) netVal = 'tcp';
+        netSel.value = netVal;
+        document.getElementById('editHost').value = sp.host || '';
+        document.getElementById('editPath').value = sp.path || '';
+
+        setEditSecurity(sp.security || 'none');
+        document.getElementById('editSNI').value = sp.sni || '';
+        var fpVal = sp.fingerprint || 'chrome';
+        if (['chrome', 'safari', 'firefox', 'random', 'none'].indexOf(fpVal) === -1) fpVal = 'chrome';
+        document.getElementById('editFingerprint').value = fpVal;
+        setSelectedAlpns(sp.alpn || []);
+        document.getElementById('editAllowInsecure').checked = !!sp.allow_insecure;
+        document.getElementById('editRealityPubKey').value = sp.reality_pub_key || '';
+        document.getElementById('editRealityShortID').value = sp.reality_short_id || '';
+
+        syncEditFormVisibility();
+        document.getElementById('editModal').classList.add('open');
+      } catch (err) {
+        showToast('Cannot load server details: ' + err.message, true);
+      }
+    }
+
+    function closeEditModal() {
+      document.getElementById('editModal').classList.remove('open');
+    }
+
+    async function saveEditedNode() {
+      var btn = document.getElementById('btnSaveNode');
+      btn.disabled = true;
+      var payload = {
+        id: document.getElementById('editId').value.trim(),
+        protocol: document.getElementById('editProtocol').value,
+        remarks: document.getElementById('editRemarks').value.trim(),
+        address: document.getElementById('editAddress').value.trim(),
+        port: parseInt(document.getElementById('editPort').value, 10) || 0,
+        credential: document.getElementById('editCredential').value.trim(),
+        method: document.getElementById('editProtocol').value === 'shadowsocks'
+          ? document.getElementById('editMethod').value
+          : '',
+        peer_public_key: document.getElementById('editPeerPubKey').value.trim(),
+        flow: document.getElementById('editFlow').value,
+        network: document.getElementById('editNetwork').value,
+        host: document.getElementById('editHost').value.trim(),
+        path: document.getElementById('editPath').value.trim(),
+        security: editSecurityMode,
+        sni: document.getElementById('editSNI').value.trim(),
+        fingerprint: document.getElementById('editFingerprint').value,
+        alpn: getSelectedAlpns(),
+        allow_insecure: document.getElementById('editAllowInsecure').checked,
+        reality_pub_key: document.getElementById('editRealityPubKey').value.trim(),
+        reality_short_id: document.getElementById('editRealityShortID').value.trim()
+      };
+
+      try {
+        var res = await apiJSON('/api/nodes/save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        closeEditModal();
+        await loadState(false);
+        if (res.restart_error) {
+          showToast('Saved, but tunnel restart failed: ' + res.restart_error, true);
+        } else {
+          showToast('Server saved');
+        }
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    // ==================== SETTINGS ====================
+
+    function toggleFragmentFields() {
+      var on = document.getElementById('setEnableFragment').checked;
+      document.getElementById('fragmentFieldsWrap').style.opacity = on ? '1' : '0.55';
+    }
+
+    function populateSettingsForm(s) {
+      document.getElementById('setEnableFragment').checked = !!s.enable_fragment;
+      document.getElementById('setFragPackets').value = s.fragment_packets || 'tlshello';
+      document.getElementById('setFragLength').value = s.fragment_length || '10-20';
+      document.getElementById('setFragInterval').value = s.fragment_interval || '10-20';
+      toggleFragmentFields();
+
+      document.getElementById('setEnableTProxy').checked = !!s.enable_tproxy;
+      document.getElementById('setAutoStart').checked = !!s.auto_start;
+      document.getElementById('setLANAccess').checked = !!s.lan_access;
+      document.getElementById('setTProxyPort').value = s.tproxy_port || 12345;
+      document.getElementById('setFWMark').value = s.fwmark || 255;
+      document.getElementById('setSocksPort').value = s.socks_port || 10808;
+      document.getElementById('setHTTPPort').value = (s.http_port != null) ? s.http_port : 10809;
+      document.getElementById('setListenAddr').value = s.listen_addr || '0.0.0.0:2017';
+      document.getElementById('setLogLevel').value = s.log_level || 'warning';
+      document.getElementById('setXrayBin').value = s.xray_bin || '/usr/bin/xray';
+      document.getElementById('setAutoUpdateMins').value = (s.auto_update_mins != null) ? s.auto_update_mins : 720;
+      document.getElementById('setAuthUser').value = s.auth_user || 'admin';
+      document.getElementById('setNewPass').value = '';
+      document.getElementById('setClearPass').checked = false;
+      document.getElementById('setDirectDomains').value = (s.direct_domains || []).join('\n');
+      document.getElementById('setBlockDomains').value = (s.block_domains || []).join('\n');
+      document.getElementById('aboutActivePort').textContent = 'Port :' + (appState.active_port || 2017);
+    }
+
+    function splitLinesClean(id) {
+      return document.getElementById(id).value
+        .split(/\r?\n/)
+        .map(function(x) { return x.trim(); })
+        .filter(Boolean);
+    }
+
+    async function saveSettings() {
+      var btn = document.getElementById('btnSaveSettings');
+      btn.disabled = true;
+      var cur = appState.settings || {};
+      var payload = {
+        listen_addr: document.getElementById('setListenAddr').value.trim(),
+        auth_user: document.getElementById('setAuthUser').value.trim() || 'admin',
+        xray_bin: document.getElementById('setXrayBin').value.trim() || '/usr/bin/xray',
+        xray_conf_path: cur.xray_conf_path || '/tmp/eshopvpn/xray-config.json',
+        tproxy_script: cur.tproxy_script || '/etc/eshopvpn/tproxy.sh',
+        enable_tproxy: document.getElementById('setEnableTProxy').checked,
+        tproxy_port: parseInt(document.getElementById('setTProxyPort').value, 10) || 12345,
+        socks_port: parseInt(document.getElementById('setSocksPort').value, 10) || 10808,
+        http_port: parseInt(document.getElementById('setHTTPPort').value, 10) || 0,
+        lan_access: document.getElementById('setLANAccess').checked,
+        fwmark: parseInt(document.getElementById('setFWMark').value, 10) || 255,
+        log_level: document.getElementById('setLogLevel').value,
+        auto_start: document.getElementById('setAutoStart').checked,
+        auto_update_mins: parseInt(document.getElementById('setAutoUpdateMins').value, 10) || 0,
+        enable_fragment: document.getElementById('setEnableFragment').checked,
+        fragment_packets: document.getElementById('setFragPackets').value,
+        fragment_length: document.getElementById('setFragLength').value.trim() || '10-20',
+        fragment_interval: document.getElementById('setFragInterval').value.trim() || '10-20',
+        direct_domains: splitLinesClean('setDirectDomains'),
+        proxy_domains: cur.proxy_domains || [],
+        block_domains: splitLinesClean('setBlockDomains'),
+        direct_ips: cur.direct_ips || [],
+        new_password: document.getElementById('setNewPass').value,
+        clear_password: document.getElementById('setClearPass').checked
+      };
+
+      try {
+        var res = await apiJSON('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        await loadState(false);
+        if (res.restart_error) {
+          showToast('Saved, but Xray restart reported: ' + res.restart_error, true);
+        } else {
+          showToast('Settings saved');
+        }
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    // ==================== ON-DEMAND LOGS & CONFIG VIEWER ====================
+
+    async function openViewerModal(mode) {
+      var modal = document.getElementById('viewerModal');
+      var titleEl = document.getElementById('viewerModalTitle');
+      var actionsEl = document.getElementById('viewerActions');
+      var box = document.getElementById('viewerContent');
+      box.textContent = 'Loading...';
+      modal.classList.add('open');
+
+      if (mode === 'logs') {
+        titleEl.textContent = 'Xray-Core Logs (Max 50 Lines)';
+        actionsEl.innerHTML =
+          '<button class="btn btn-sm" onclick="openViewerModal(\'logs\')">Refresh</button>' +
+          '<button class="btn btn-sm btn-danger" onclick="clearLogs()">Clear</button>';
+        try {
+          var res = await apiJSON('/api/logs');
+          var lines = res.lines || [];
+          box.textContent = lines.length ? lines.join('\n') : '(No log lines recorded yet)';
+        } catch (err) {
+          box.textContent = 'Error loading logs: ' + err.message;
+        }
+      } else {
+        titleEl.textContent = 'Generated Xray config.json';
+        actionsEl.innerHTML = '<button class="btn btn-sm btn-primary" onclick="copyViewerText()">Copy JSON</button>';
+        try {
+          var cRes = await apiJSON('/api/config/preview');
+          box.textContent = cRes.config || '';
+        } catch (err) {
+          box.textContent = 'Cannot generate config preview: ' + err.message;
+        }
+      }
+    }
+
+    async function clearLogs() {
+      try {
+        await apiJSON('/api/logs', { method: 'DELETE' });
+        document.getElementById('viewerContent').textContent = '(Logs cleared)';
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    function copyViewerText() {
+      var txt = document.getElementById('viewerContent').textContent;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(function() {
+          showToast('Copied config.json');
+        });
+      }
+    }
+
+    function closeViewerModal() {
+      document.getElementById('viewerModal').classList.remove('open');
+    }
+
+    // Initial on-demand fetch (no background setInterval polling)
+    loadState(false);
+  </script>
+</body>
+</html>

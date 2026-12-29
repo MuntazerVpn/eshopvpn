@@ -1,0 +1,1091 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+//go:embed web/*
+var embeddedWebFS embed.FS
+
+type AppServer struct {
+	store      *DataStore
+	xray       *XrayManager
+	activePort int
+}
+
+func applyLowRAMRuntimeDefaults() {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(20)
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(15 * 1024 * 1024) // 15 MiB ceiling for <64MB OpenWrt routers
+	}
+}
+
+// bindWithFallback attempts to bind the configured host:port (default 0.0.0.0:2017).
+// If the preferred port is already in use, it automatically scans 2018-2099, and finally
+// falls back to an OS-assigned free port (:0). The active port is saved to portFile (/tmp/eshopvpn.port).
+func bindWithFallback(configuredAddr string, portFile string) (net.Listener, string, int, bool, error) {
+	addr := strings.TrimSpace(configuredAddr)
+	if addr == "" {
+		addr = "0.0.0.0:2017"
+	}
+
+	host := "0.0.0.0"
+	preferredPort := 2017
+	if h, pStr, err := net.SplitHostPort(addr); err == nil {
+		host = h
+		if p, pErr := strconv.Atoi(pStr); pErr == nil && p >= 0 && p <= 65535 {
+			preferredPort = p
+		}
+	} else if p, pErr := strconv.Atoi(strings.TrimPrefix(addr, ":")); pErr == nil && p >= 0 && p <= 65535 {
+		preferredPort = p
+	}
+
+	tryListen := func(p int) (net.Listener, int, error) {
+		ln, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(p)))
+		if err != nil {
+			return nil, 0, err
+		}
+		tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+		if !ok {
+			_ = ln.Close()
+			return nil, 0, errors.New("unexpected non-TCP listener address")
+		}
+		return ln, tcpAddr.Port, nil
+	}
+
+	var (
+		ln          net.Listener
+		actualPort  int
+		usedFallback bool
+		err         error
+	)
+
+	// 1. Try preferred port first (default 2017).
+	ln, actualPort, err = tryListen(preferredPort)
+	if err != nil && preferredPort != 0 {
+		usedFallback = true
+		// 2. Scan fallback range 2018..2099.
+		for candidate := 2018; candidate <= 2099; candidate++ {
+			if candidate == preferredPort {
+				continue
+			}
+			if ln, actualPort, err = tryListen(candidate); err == nil {
+				break
+			}
+		}
+		// 3. Final fallback: OS-assigned ephemeral free port.
+		if ln == nil {
+			ln, actualPort, err = tryListen(0)
+		}
+	}
+	if err != nil || ln == nil {
+		return nil, "", 0, false, fmt.Errorf("unable to bind HTTP listener (tried %d, 2018-2099, and :0): %w", preferredPort, err)
+	}
+
+	if strings.TrimSpace(portFile) != "" {
+		_ = os.MkdirAll(filepath.Dir(portFile), 0755)
+		_ = os.WriteFile(portFile, []byte(fmt.Sprintf("%d\n", actualPort)), 0644)
+	}
+
+	boundHost := host
+	if boundHost == "" {
+		boundHost = "0.0.0.0"
+	}
+	return ln, net.JoinHostPort(boundHost, strconv.Itoa(actualPort)), actualPort, usedFallback, nil
+}
+
+func main() {
+	applyLowRAMRuntimeDefaults()
+
+	var (
+		dataPathFlag   = flag.String("data", "/etc/eshopvpn/data.json", "Path to persistent data.json file")
+		portFileFlag   = flag.String("portfile", DefaultPortFile, "Path to write active HTTP port (/tmp/eshopvpn.port)")
+		listenFlag     = flag.String("listen", "", "Override HTTP listen address (default 0.0.0.0:2017)")
+		xrayBinFlag    = flag.String("xray", "", "Override xray-core binary path")
+		tproxyPathFlag = flag.String("tproxy", "", "Override nftables tproxy.sh script path")
+		authUserFlag   = flag.String("user", "", "Optional Basic Auth username override")
+		authPassFlag   = flag.String("pass", "", "Optional Basic Auth password override")
+	)
+	flag.Parse()
+
+	store, err := LoadDataStore(*dataPathFlag)
+	if err != nil {
+		log.Fatalf("[eshopvpn] fatal: %v", err)
+	}
+
+	if *listenFlag != "" || *xrayBinFlag != "" || *tproxyPathFlag != "" || *authUserFlag != "" || *authPassFlag != "" {
+		_ = store.Update(true, func(d *AppData) error {
+			if *listenFlag != "" {
+				d.Settings.ListenAddr = *listenFlag
+			}
+			if *xrayBinFlag != "" {
+				d.Settings.XrayBin = *xrayBinFlag
+			}
+			if *tproxyPathFlag != "" {
+				d.Settings.TProxyScript = *tproxyPathFlag
+			}
+			if *authUserFlag != "" {
+				d.Settings.AuthUser = *authUserFlag
+			}
+			if *authPassFlag != "" {
+				d.Settings.AuthPass = *authPassFlag
+			}
+			return nil
+		})
+	}
+
+	snap := store.Snapshot()
+	ln, boundAddr, actualPort, usedFallback, err := bindWithFallback(snap.Settings.ListenAddr, *portFileFlag)
+	if err != nil {
+		log.Fatalf("[eshopvpn] fatal bind error: %v", err)
+	}
+
+	xrayMgr := NewXrayManager()
+	srv := &AppServer{
+		store:      store,
+		xray:       xrayMgr,
+		activePort: actualPort,
+	}
+
+	if usedFallback {
+		log.Printf("[eshopvpn] preferred address %s was in use; fell back to http://%s", snap.Settings.ListenAddr, boundAddr)
+		xrayMgr.Logf("Port fallback active: %s busy -> bound http://%s (saved to %s)", snap.Settings.ListenAddr, boundAddr, *portFileFlag)
+	} else {
+		xrayMgr.Logf("eshopvpn initialized on http://%s (port file: %s)", boundAddr, *portFileFlag)
+	}
+
+	if snap.Settings.AutoStart && snap.ActiveNodeID != "" && len(snap.Nodes) > 0 {
+		if err := xrayMgr.Start(snap); err != nil {
+			log.Printf("[eshopvpn] auto-start skipped/failed: %v", err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go srv.subscriptionSchedulerLoop(ctx)
+
+	mux := srv.buildRoutes()
+	httpServer := &http.Server{
+		Addr:              boundAddr,
+		Handler:           srv.basicAuthMiddleware(mux),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		sig := <-sigCh
+		log.Printf("[eshopvpn] received signal %v, shutting down cleanly...", sig)
+		cancel()
+		_ = xrayMgr.Stop()
+		if *portFileFlag != "" {
+			_ = os.Remove(*portFileFlag)
+		}
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		_ = httpServer.Shutdown(shutCtx)
+	}()
+
+	log.Printf("[eshopvpn] Web UI active at http://%s (port %d written to %s)", boundAddr, actualPort, *portFileFlag)
+	if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("[eshopvpn] HTTP server failed: %v", err)
+	}
+}
+
+func (s *AppServer) buildRoutes() *http.ServeMux {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/api/state", s.handleState)
+	mux.HandleFunc("/api/import", s.handleImport)
+	mux.HandleFunc("/api/subscriptions/update", s.handleSubscriptionsUpdate)
+	mux.HandleFunc("/api/subscriptions", s.handleSubscriptionsDelete)
+	mux.HandleFunc("/api/nodes/edit", s.handleNodeEditGet)
+	mux.HandleFunc("/api/nodes/save", s.handleNodeEditSave)
+	mux.HandleFunc("/api/nodes/select", s.handleNodeSelect)
+	mux.HandleFunc("/api/nodes/ping", s.handleNodesPing)
+	mux.HandleFunc("/api/nodes/realping", s.handleNodesRealPing)
+	mux.HandleFunc("/api/nodes", s.handleNodesDelete)
+	mux.HandleFunc("/api/service", s.handleServiceControl)
+	mux.HandleFunc("/api/logs", s.handleLogs)
+	mux.HandleFunc("/api/config/preview", s.handleConfigPreview)
+	mux.HandleFunc("/api/settings", s.handleSettings)
+
+	webRoot, err := fs.Sub(embeddedWebFS, "web")
+	if err != nil {
+		log.Fatalf("embedded web fs error: %v", err)
+	}
+	fileServer := http.FileServer(http.FS(webRoot))
+	mux.Handle("/", fileServer)
+
+	return mux
+}
+
+// basicAuthMiddleware enforces constant-time HTTP Basic Authentication whenever AuthPass is configured.
+func (s *AppServer) basicAuthMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		snap := s.store.Snapshot()
+		wantPass := snap.Settings.AuthPass
+		if wantPass == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		wantUser := snap.Settings.AuthUser
+		if wantUser == "" {
+			wantUser = "admin"
+		}
+
+		gotUser, gotPass, ok := r.BasicAuth()
+		userHashGot := sha256.Sum256([]byte(gotUser))
+		userHashWant := sha256.Sum256([]byte(wantUser))
+		passHashGot := sha256.Sum256([]byte(gotPass))
+		passHashWant := sha256.Sum256([]byte(wantPass))
+
+		userOK := subtle.ConstantTimeCompare(userHashGot[:], userHashWant[:]) == 1
+		passOK := subtle.ConstantTimeCompare(passHashGot[:], passHashWant[:]) == 1
+
+		if !ok || !userOK || !passOK {
+			w.Header().Set("WWW-Authenticate", `Basic realm="eshopvpn"`)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ============================================================================
+// REST API Handlers (Strictly On-Demand, Zero Background Polling / WebSockets)
+// ============================================================================
+
+func (s *AppServer) handleState(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	snap := s.store.Snapshot()
+	st := s.xray.Status(snap.Settings.XrayBin)
+
+	authEnabled := snap.Settings.AuthPass != ""
+	snap.Settings.AuthPass = ""
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":         st,
+		"active_port":    s.activePort,
+		"active_node_id": snap.ActiveNodeID,
+		"auth_enabled":   authEnabled,
+		"settings":       snap.Settings,
+		"subscriptions":  snap.Subscriptions,
+		"nodes":          snap.Nodes,
+	})
+}
+
+func (s *AppServer) handleImport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		Input string `json:"input"`
+		Name  string `json:"name"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	input := strings.TrimSpace(req.Input)
+	if input == "" {
+		writeJSONError(w, http.StatusBadRequest, "input link or subscription URL is empty")
+		return
+	}
+
+	if IsLikelySubscriptionURL(input) {
+		subID := shortHash("sub|" + input)
+		res, err := FetchSubscription(r.Context(), input, subID)
+		if err != nil {
+			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("subscription fetch failed: %v", err))
+			return
+		}
+
+		subName := strings.TrimSpace(req.Name)
+		if subName == "" {
+			subName = res.Title
+		}
+		if subName == "" {
+			if u, err := url.Parse(input); err == nil && u.Host != "" {
+				subName = u.Hostname()
+			} else {
+				subName = "Subscription"
+			}
+		}
+
+		err = s.store.Update(true, func(d *AppData) error {
+			now := time.Now().Unix()
+			subObj := Subscription{
+				ID:        subID,
+				Name:      subName,
+				URL:       input,
+				Enabled:   true,
+				UpdatedAt: now,
+				NodeCount: len(res.Nodes),
+				Upload:    res.Upload,
+				Download:  res.Download,
+				Total:     res.Total,
+				Expire:    res.Expire,
+			}
+			replaced := false
+			for i := range d.Subscriptions {
+				if d.Subscriptions[i].ID == subID || d.Subscriptions[i].URL == input {
+					subObj.ID = d.Subscriptions[i].ID
+					d.Subscriptions[i] = subObj
+					subID = subObj.ID
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				d.Subscriptions = append(d.Subscriptions, subObj)
+			}
+
+			for i := range res.Nodes {
+				res.Nodes[i].SubID = subID
+				res.Nodes[i].ID = generateNodeID(subID, &res.Nodes[i])
+			}
+			kept := make([]Node, 0, len(d.Nodes)+len(res.Nodes))
+			for _, existing := range d.Nodes {
+				if existing.SubID != subID {
+					kept = append(kept, existing)
+				}
+			}
+			d.Nodes = append(kept, res.Nodes...)
+			ensureValidActiveNode(d)
+			return nil
+		})
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		s.xray.Logf("Imported subscription %q (%d nodes)", subName, len(res.Nodes))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"type":     "subscription",
+			"sub_id":   subID,
+			"added":    len(res.Nodes),
+			"warnings": res.Warnings,
+		})
+		return
+	}
+
+	nodes, warnings, err := ParseSubscriptionContent([]byte(input), "manual")
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if customName := strings.TrimSpace(req.Name); customName != "" && len(nodes) == 1 {
+		nodes[0].Name = customName
+		nodes[0].ID = generateNodeID("manual", &nodes[0])
+	}
+
+	err = s.store.Update(true, func(d *AppData) error {
+		indexByID := make(map[string]int, len(d.Nodes))
+		for i, n := range d.Nodes {
+			indexByID[n.ID] = i
+		}
+		for _, n := range nodes {
+			n.SubID = "manual"
+			if idx, exists := indexByID[n.ID]; exists {
+				d.Nodes[idx] = n
+			} else {
+				d.Nodes = append(d.Nodes, n)
+				indexByID[n.ID] = len(d.Nodes) - 1
+			}
+		}
+		ensureValidActiveNode(d)
+		return nil
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	s.xray.Logf("Imported %d node(s)", len(nodes))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"type":     "nodes",
+		"added":    len(nodes),
+		"warnings": warnings,
+	})
+}
+
+func (s *AppServer) handleNodeEditGet(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true,
+			"spec": NodeEditSpec{
+				Protocol:    "vless",
+				Port:        443,
+				Network:     "ws",
+				Path:        "/",
+				Security:    "tls",
+				Fingerprint: "chrome",
+				ALPN:        []string{"http/1.1"},
+			},
+		})
+		return
+	}
+
+	snap := s.store.Snapshot()
+	for _, n := range snap.Nodes {
+		if n.ID == id {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":   true,
+				"spec": ExtractNodeEditSpec(n),
+			})
+			return
+		}
+	}
+	writeJSONError(w, http.StatusNotFound, "server node not found")
+}
+
+func (s *AppServer) handleNodeEditSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var spec NodeEditSpec
+	if err := decodeJSONBody(r, &spec); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var savedNode *Node
+	var wasActive bool
+	err := s.store.Update(true, func(d *AppData) error {
+		var existing *Node
+		existingIdx := -1
+		if strings.TrimSpace(spec.ID) != "" {
+			for i := range d.Nodes {
+				if d.Nodes[i].ID == spec.ID {
+					nCopy := d.Nodes[i]
+					existing = &nCopy
+					existingIdx = i
+					break
+				}
+			}
+		}
+
+		built, bErr := BuildNodeFromEditSpec(existing, spec)
+		if bErr != nil {
+			return bErr
+		}
+		savedNode = built
+
+		if existingIdx >= 0 {
+			d.Nodes[existingIdx] = *built
+			wasActive = (d.ActiveNodeID == built.ID)
+		} else {
+			d.Nodes = append(d.Nodes, *built)
+		}
+		ensureValidActiveNode(d)
+		return nil
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.xray.Logf("Saved server [%s] %s (%s:%d)", savedNode.Badge, savedNode.Name, savedNode.Address, savedNode.Port)
+
+	var restartErr string
+	if wasActive && s.xray.IsRunning() {
+		if rErr := s.xray.Restart(s.store.Snapshot()); rErr != nil {
+			restartErr = rErr.Error()
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"node":          savedNode,
+		"restart_error": restartErr,
+	})
+}
+
+func (s *AppServer) handleSubscriptionsUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	_ = decodeJSONBody(r, &req)
+
+	updatedCount, totalNodes, errs := s.refreshSubscriptions(r.Context(), strings.TrimSpace(req.ID))
+	if updatedCount == 0 && len(errs) > 0 {
+		writeJSONError(w, http.StatusBadGateway, strings.Join(errs, "; "))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"updated":     updatedCount,
+		"total_nodes": totalNodes,
+		"errors":      errs,
+	})
+}
+
+func (s *AppServer) refreshSubscriptions(ctx context.Context, targetID string) (int, int, []string) {
+	snap := s.store.Snapshot()
+	var targets []Subscription
+	for _, sub := range snap.Subscriptions {
+		if targetID != "" {
+			if sub.ID == targetID {
+				targets = append(targets, sub)
+			}
+		} else if sub.Enabled {
+			targets = append(targets, sub)
+		}
+	}
+
+	var (
+		updatedCount int
+		totalNodes   int
+		errs         []string
+		activeSubHit bool
+	)
+
+	for _, sub := range targets {
+		res, err := FetchSubscription(ctx, sub.URL, sub.ID)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", sub.Name, err))
+			_ = s.store.Update(true, func(d *AppData) error {
+				for i := range d.Subscriptions {
+					if d.Subscriptions[i].ID == sub.ID {
+						d.Subscriptions[i].LastError = err.Error()
+					}
+				}
+				return nil
+			})
+			continue
+		}
+
+		_ = s.store.Update(true, func(d *AppData) error {
+			for i := range d.Subscriptions {
+				if d.Subscriptions[i].ID == sub.ID {
+					d.Subscriptions[i].UpdatedAt = time.Now().Unix()
+					d.Subscriptions[i].NodeCount = len(res.Nodes)
+					d.Subscriptions[i].LastError = ""
+					if res.Total > 0 {
+						d.Subscriptions[i].Upload = res.Upload
+						d.Subscriptions[i].Download = res.Download
+						d.Subscriptions[i].Total = res.Total
+						d.Subscriptions[i].Expire = res.Expire
+					}
+					break
+				}
+			}
+
+			type latPair struct{ tcp, real int }
+			prevLat := make(map[string]latPair)
+			kept := make([]Node, 0, len(d.Nodes)+len(res.Nodes))
+			for _, existing := range d.Nodes {
+				if existing.SubID == sub.ID {
+					prevLat[existing.ID] = latPair{existing.LatencyMs, existing.RealLatencyMs}
+					if existing.ID == d.ActiveNodeID {
+						activeSubHit = true
+					}
+				} else {
+					kept = append(kept, existing)
+				}
+			}
+			for i := range res.Nodes {
+				if lp, ok := prevLat[res.Nodes[i].ID]; ok {
+					res.Nodes[i].LatencyMs = lp.tcp
+					res.Nodes[i].RealLatencyMs = lp.real
+				}
+			}
+			d.Nodes = append(kept, res.Nodes...)
+			ensureValidActiveNode(d)
+			return nil
+		})
+
+		updatedCount++
+		totalNodes += len(res.Nodes)
+		s.xray.Logf("Updated subscription %q (%d nodes)", sub.Name, len(res.Nodes))
+	}
+
+	if activeSubHit && s.xray.IsRunning() {
+		_ = s.xray.Restart(s.store.Snapshot())
+	}
+
+	return updatedCount, totalNodes, errs
+}
+
+func (s *AppServer) handleSubscriptionsDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	subID := strings.TrimSpace(r.URL.Query().Get("id"))
+	if subID == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing subscription id")
+		return
+	}
+
+	err := s.store.Update(true, func(d *AppData) error {
+		subs := make([]Subscription, 0, len(d.Subscriptions))
+		for _, sub := range d.Subscriptions {
+			if sub.ID != subID {
+				subs = append(subs, sub)
+			}
+		}
+		d.Subscriptions = subs
+
+		nodes := make([]Node, 0, len(d.Nodes))
+		for _, n := range d.Nodes {
+			if n.SubID != subID {
+				nodes = append(nodes, n)
+			}
+		}
+		d.Nodes = nodes
+		ensureValidActiveNode(d)
+		return nil
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *AppServer) handleNodesDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	nodeID := strings.TrimSpace(r.URL.Query().Get("id"))
+	subID := strings.TrimSpace(r.URL.Query().Get("sub_id"))
+	if nodeID == "" && subID == "" {
+		writeJSONError(w, http.StatusBadRequest, "specify node id or sub_id")
+		return
+	}
+
+	err := s.store.Update(true, func(d *AppData) error {
+		kept := make([]Node, 0, len(d.Nodes))
+		for _, n := range d.Nodes {
+			if nodeID != "" && n.ID == nodeID {
+				continue
+			}
+			if subID != "" && (n.SubID == subID || (subID == "manual" && n.SubID == "")) {
+				continue
+			}
+			kept = append(kept, n)
+		}
+		d.Nodes = kept
+		ensureValidActiveNode(d)
+		return nil
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *AppServer) handleNodeSelect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil || strings.TrimSpace(req.ID) == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing node id")
+		return
+	}
+
+	err := s.store.Update(true, func(d *AppData) error {
+		for _, n := range d.Nodes {
+			if n.ID == req.ID {
+				d.ActiveNodeID = req.ID
+				return nil
+			}
+		}
+		return fmt.Errorf("node %q not found", req.ID)
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+
+	snap := s.store.Snapshot()
+	var restartErr string
+	if s.xray.IsRunning() {
+		if err := s.xray.Restart(snap); err != nil {
+			restartErr = err.Error()
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"active_node":   req.ID,
+		"status":        s.xray.Status(snap.Settings.XrayBin),
+		"restart_error": restartErr,
+	})
+}
+
+func (s *AppServer) handleNodesPing(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		ID    string `json:"id"`
+		SubID string `json:"sub_id"`
+	}
+	_ = decodeJSONBody(r, &req)
+
+	snap := s.store.Snapshot()
+	var targets []Node
+	for _, n := range snap.Nodes {
+		if req.ID != "" {
+			if n.ID == req.ID {
+				targets = append(targets, n)
+			}
+		} else if req.SubID != "" {
+			group := n.SubID
+			if group == "" {
+				group = "manual"
+			}
+			if group == req.SubID {
+				targets = append(targets, n)
+			}
+		} else {
+			targets = append(targets, n)
+		}
+	}
+
+	pingCtx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	results := PingNodesBatch(pingCtx, targets)
+
+	// Update latencies in memory ONLY (persist=false) to prevent flash wear on OpenWrt.
+	_ = s.store.Update(false, func(d *AppData) error {
+		for i := range d.Nodes {
+			if ms, ok := results[d.Nodes[i].ID]; ok {
+				d.Nodes[i].LatencyMs = ms
+			}
+		}
+		return nil
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"results": results,
+	})
+}
+
+func (s *AppServer) handleNodesRealPing(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		ID  string `json:"id"`
+		URL string `json:"url"`
+	}
+	_ = decodeJSONBody(r, &req)
+
+	snap := s.store.Snapshot()
+	targetID := strings.TrimSpace(req.ID)
+	if targetID == "" {
+		targetID = snap.ActiveNodeID
+	}
+	if targetID == "" {
+		writeJSONError(w, http.StatusBadRequest, "no server selected for Real HTTP Delay test")
+		return
+	}
+
+	var target *Node
+	for i := range snap.Nodes {
+		if snap.Nodes[i].ID == targetID {
+			nCopy := snap.Nodes[i]
+			target = &nCopy
+			break
+		}
+	}
+	if target == nil {
+		writeJSONError(w, http.StatusNotFound, "server node not found")
+		return
+	}
+
+	testURL := strings.TrimSpace(req.URL)
+	if testURL == "" {
+		testURL = DefaultRealPingURL
+	}
+
+	ms, err := s.xray.TestNodeRealHTTPDelay(r.Context(), snap, *target, testURL)
+	if err != nil {
+		ms = -1
+	}
+
+	_ = s.store.Update(false, func(d *AppData) error {
+		for i := range d.Nodes {
+			if d.Nodes[i].ID == target.ID {
+				d.Nodes[i].RealLatencyMs = ms
+				break
+			}
+		}
+		return nil
+	})
+
+	errStr := ""
+	if err != nil {
+		errStr = err.Error()
+		s.xray.Logf("Real HTTP 204 test FAILED for %s: %v", target.Name, err)
+	} else {
+		s.xray.Logf("Real HTTP 204 test OK for %s: %d ms (%s)", target.Name, ms, testURL)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":    err == nil,
+		"id":    target.ID,
+		"ms":    ms,
+		"url":   testURL,
+		"error": errStr,
+	})
+}
+
+func (s *AppServer) handleServiceControl(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		Action string `json:"action"` // start, stop, restart, toggle
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	snap := s.store.Snapshot()
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "toggle" {
+		if s.xray.IsRunning() {
+			action = "stop"
+		} else {
+			action = "start"
+		}
+	}
+
+	var err error
+	switch action {
+	case "start":
+		err = s.xray.Start(snap)
+	case "stop":
+		err = s.xray.Stop()
+	case "restart":
+		err = s.xray.Restart(snap)
+	default:
+		writeJSONError(w, http.StatusBadRequest, "action must be start, stop, restart, or toggle")
+		return
+	}
+
+	st := s.xray.Status(snap.Settings.XrayBin)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"ok":     false,
+			"error":  err.Error(),
+			"status": st,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"status": st,
+	})
+}
+
+func (s *AppServer) handleLogs(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"lines": s.xray.Logs(),
+		})
+	case http.MethodDelete:
+		s.xray.ClearLogs()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *AppServer) handleConfigPreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	snap := s.store.Snapshot()
+	_, maj := DetectXrayVersion(snap.Settings.XrayBin)
+	cfgBytes, _, err := GenerateXrayConfig(snap, maj)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config": string(cfgBytes),
+	})
+}
+
+func (s *AppServer) handleSettings(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		AppSettings
+		NewPassword   string `json:"new_password"`
+		ClearPassword bool   `json:"clear_password"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	err := s.store.Update(true, func(d *AppData) error {
+		existingPass := d.Settings.AuthPass
+		existingListen := d.Settings.ListenAddr
+		d.Settings = req.AppSettings
+		if strings.TrimSpace(d.Settings.ListenAddr) == "" {
+			d.Settings.ListenAddr = existingListen
+		}
+		switch {
+		case req.ClearPassword:
+			d.Settings.AuthPass = ""
+		case req.NewPassword != "":
+			d.Settings.AuthPass = req.NewPassword
+		default:
+			d.Settings.AuthPass = existingPass
+		}
+		return nil
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	snap := s.store.Snapshot()
+	var restartErr string
+	if s.xray.IsRunning() {
+		if err := s.xray.Restart(snap); err != nil {
+			restartErr = err.Error()
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"restart_error": restartErr,
+	})
+}
+
+// ============================================================================
+// Scheduled Subscription Auto-Updater & Helpers
+// ============================================================================
+
+func (s *AppServer) subscriptionSchedulerLoop(ctx context.Context) {
+	ticker := time.NewTicker(1 * time.Minute)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			snap := s.store.Snapshot()
+			intervalMins := snap.Settings.AutoUpdateMins
+			if intervalMins <= 0 || len(snap.Subscriptions) == 0 {
+				continue
+			}
+			threshold := time.Now().Unix() - int64(intervalMins*60)
+			for _, sub := range snap.Subscriptions {
+				if sub.Enabled && sub.UpdatedAt <= threshold {
+					subCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+					_, _, _ = s.refreshSubscriptions(subCtx, sub.ID)
+					cancel()
+				}
+			}
+		}
+	}
+}
+
+func ensureValidActiveNode(d *AppData) {
+	if len(d.Nodes) == 0 {
+		d.ActiveNodeID = ""
+		return
+	}
+	for _, n := range d.Nodes {
+		if n.ID == d.ActiveNodeID {
+			return
+		}
+	}
+	d.ActiveNodeID = d.Nodes[0].ID
+}
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])[:12]
+}
+
+func decodeJSONBody(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	dec := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024))
+	return dec.Decode(dst)
+}
+
+func writeJSON(w http.ResponseWriter, code int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeJSONError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]any{
+		"ok":    false,
+		"error": msg,
+	})
+}

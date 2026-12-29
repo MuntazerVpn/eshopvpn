@@ -1,0 +1,858 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	maxLogLines        = 50
+	DefaultRealPingURL = "http://cp.cloudflare.com/generate_204"
+)
+
+// LogRingBuffer stores a fixed-capacity circular buffer of recent Xray and supervisor log lines
+// in RAM (max 50 lines) so zero flash storage is consumed on OpenWrt routers.
+type LogRingBuffer struct {
+	mu    sync.Mutex
+	lines []string
+	head  int
+	count int
+	cap   int
+}
+
+func NewLogRingBuffer(capacity int) *LogRingBuffer {
+	if capacity <= 0 {
+		capacity = maxLogLines
+	}
+	return &LogRingBuffer{
+		lines: make([]string, capacity),
+		cap:   capacity,
+	}
+}
+
+func (rb *LogRingBuffer) Add(line string) {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+
+	idx := (rb.head + rb.count) % rb.cap
+	if rb.count == rb.cap {
+		rb.lines[rb.head] = line
+		rb.head = (rb.head + 1) % rb.cap
+	} else {
+		rb.lines[idx] = line
+		rb.count++
+	}
+}
+
+func (rb *LogRingBuffer) Addf(format string, args ...any) {
+	ts := time.Now().Format("15:04:05")
+	rb.Add(fmt.Sprintf("%s [eshopvpn] %s", ts, fmt.Sprintf(format, args...)))
+}
+
+func (rb *LogRingBuffer) Snapshot() []string {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+
+	out := make([]string, rb.count)
+	for i := 0; i < rb.count; i++ {
+		out[i] = rb.lines[(rb.head+i)%rb.cap]
+	}
+	return out
+}
+
+func (rb *LogRingBuffer) Clear() {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	rb.head = 0
+	rb.count = 0
+}
+
+// ServiceStatus describes the live state of xray-core and nftables TProxy.
+type ServiceStatus struct {
+	Running        bool   `json:"running"`
+	PID            int    `json:"pid"`
+	UptimeSec      int64  `json:"uptime_sec"`
+	XrayVersion    string `json:"xray_version"`
+	XrayMajor      int    `json:"xray_major"`
+	ActiveNodeID   string `json:"active_node_id"`
+	ActiveNodeName string `json:"active_node_name"`
+	TProxyActive   bool   `json:"tproxy_active"`
+	FragmentActive bool   `json:"fragment_active"`
+	LastError      string `json:"last_error,omitempty"`
+}
+
+// XrayManager supervises the xray-core child process, coordinates nftables TProxy setup/teardown,
+// and executes Real HTTP 204 tunnel delay checks within strict <64MB RAM limits.
+type XrayManager struct {
+	mu           sync.Mutex
+	realPingMu   sync.Mutex
+	cmd          *exec.Cmd
+	doneCh       chan error
+	startedAt    time.Time
+	stopping     bool
+	tproxyActive bool
+	activeNodeID string
+	activeName   string
+	lastErr      string
+	lastSettings AppSettings
+	logs         *LogRingBuffer
+}
+
+func NewXrayManager() *XrayManager {
+	return &XrayManager{
+		logs: NewLogRingBuffer(maxLogLines),
+	}
+}
+
+// Logs returns the last 50 lines captured from xray-core and the process supervisor.
+func (m *XrayManager) Logs() []string {
+	return m.logs.Snapshot()
+}
+
+// ClearLogs resets the in-memory ring buffer.
+func (m *XrayManager) ClearLogs() {
+	m.logs.Clear()
+}
+
+// Logf appends an operational message into the UI-visible log ring buffer.
+func (m *XrayManager) Logf(format string, args ...any) {
+	m.logs.Addf(format, args...)
+}
+
+var (
+	xrayVerMu      sync.Mutex
+	cachedVerBin   string
+	cachedVerMtime int64
+	cachedVerStr   string
+	cachedVerMaj   int
+)
+
+// DetectXrayVersion queries `xray version` once per binary mtime and caches the result
+// so status fetches do not fork redundant subprocesses on low-RAM routers.
+func DetectXrayVersion(binPath string) (string, int) {
+	resolved, err := exec.LookPath(binPath)
+	if err != nil {
+		return "not found", 0
+	}
+	var mtime int64
+	if st, sErr := os.Stat(resolved); sErr == nil {
+		mtime = st.ModTime().UnixNano()
+	}
+
+	xrayVerMu.Lock()
+	if resolved == cachedVerBin && mtime == cachedVerMtime && cachedVerStr != "" {
+		v, maj := cachedVerStr, cachedVerMaj
+		xrayVerMu.Unlock()
+		return v, maj
+	}
+	xrayVerMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	out, err := exec.CommandContext(ctx, resolved, "version").CombinedOutput()
+	if err != nil {
+		return "not found", 0
+	}
+	firstLine := strings.TrimSpace(strings.SplitN(string(out), "\n", 2)[0])
+	verStr, maj := "unknown", 0
+	for _, f := range strings.Fields(firstLine) {
+		f = strings.TrimPrefix(f, "v")
+		if len(f) > 0 && f[0] >= '0' && f[0] <= '9' && strings.Contains(f, ".") {
+			dot := strings.IndexByte(f, '.')
+			maj, _ = strconv.Atoi(f[:dot])
+			verStr = f
+			break
+		}
+	}
+	if verStr == "unknown" && firstLine != "" {
+		verStr = firstLine
+	}
+
+	xrayVerMu.Lock()
+	cachedVerBin = resolved
+	cachedVerMtime = mtime
+	cachedVerStr = verStr
+	cachedVerMaj = maj
+	xrayVerMu.Unlock()
+
+	return verStr, maj
+}
+
+// buildXrayEnv returns an environment slice constraining xray-core's Go runtime garbage collector
+// (GOGC=20, GOMEMLIMIT=30MiB) so routers with <64MB free RAM never OOM.
+func buildXrayEnv(gogc, gomemlimit string) []string {
+	base := os.Environ()
+	out := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "GOGC=") || strings.HasPrefix(kv, "GOMEMLIMIT=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "GOGC="+gogc, "GOMEMLIMIT="+gomemlimit)
+	return out
+}
+
+// Status returns a thread-safe snapshot of the xray-core process and TProxy state.
+func (m *XrayManager) Status(binPath string) ServiceStatus {
+	verStr, maj := DetectXrayVersion(binPath)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	st := ServiceStatus{
+		XrayVersion:  verStr,
+		XrayMajor:    maj,
+		TProxyActive: m.tproxyActive,
+		LastError:    m.lastErr,
+	}
+	if m.cmd != nil && m.cmd.Process != nil && !m.stopping {
+		st.Running = true
+		st.PID = m.cmd.Process.Pid
+		st.UptimeSec = int64(time.Since(m.startedAt).Seconds())
+		st.ActiveNodeID = m.activeNodeID
+		st.ActiveNodeName = m.activeName
+		st.FragmentActive = m.lastSettings.EnableFragment
+	}
+	return st
+}
+
+// IsRunning reports whether xray-core is currently active.
+func (m *XrayManager) IsRunning() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cmd != nil && m.cmd.Process != nil && !m.stopping
+}
+
+// Start generates config.json in RAM (/tmp), launches xray-core with GOGC=20 & GOMEMLIMIT=30MiB,
+// verifies startup stability, and applies nftables TProxy rules if enabled.
+func (m *XrayManager) Start(d AppData) error {
+	m.mu.Lock()
+	if m.cmd != nil && m.cmd.Process != nil && !m.stopping {
+		m.mu.Unlock()
+		return errors.New("xray-core is already running")
+	}
+	m.mu.Unlock()
+
+	binPath, err := exec.LookPath(d.Settings.XrayBin)
+	if err != nil {
+		m.setLastError(fmt.Sprintf("xray binary not found at %q", d.Settings.XrayBin))
+		m.Logf("ERROR: xray binary not found at %s", d.Settings.XrayBin)
+		return fmt.Errorf("xray binary not found at %q: %w", d.Settings.XrayBin, err)
+	}
+
+	_, xrayMajor := DetectXrayVersion(binPath)
+	cfgBytes, activeNode, err := GenerateXrayConfig(d, xrayMajor)
+	if err != nil {
+		m.setLastError(err.Error())
+		m.Logf("ERROR generating config: %v", err)
+		return err
+	}
+
+	if xrayMajor >= 26 && activeNode.Outbound.StreamSettings != nil &&
+		activeNode.Outbound.StreamSettings.TLSSettings != nil &&
+		activeNode.Outbound.StreamSettings.TLSSettings.AllowInsecure {
+		m.Logf("NOTE: Xray v%d+ forbids allowInsecure=true; cleared automatically for startup compatibility", xrayMajor)
+	}
+
+	confPath := d.Settings.XrayConfPath
+	if err := os.MkdirAll(filepath.Dir(confPath), 0700); err != nil {
+		return fmt.Errorf("mkdir %s: %w", filepath.Dir(confPath), err)
+	}
+	if err := os.WriteFile(confPath, cfgBytes, 0600); err != nil {
+		return fmt.Errorf("write %s: %w", confPath, err)
+	}
+
+	xEnv := buildXrayEnv("20", "30MiB")
+
+	// Pre-validate generated JSON with `xray run -test -c` before touching live network rules.
+	testCtx, testCancel := context.WithTimeout(context.Background(), 4*time.Second)
+	testCmd := exec.CommandContext(testCtx, binPath, "run", "-test", "-c", confPath)
+	testCmd.Env = xEnv
+	testOut, testErr := testCmd.CombinedOutput()
+	testCancel()
+	if testErr != nil {
+		msg := strings.TrimSpace(string(testOut))
+		if msg == "" {
+			msg = testErr.Error()
+		}
+		for _, line := range strings.Split(msg, "\n") {
+			if t := strings.TrimSpace(line); t != "" {
+				m.logs.Add(t)
+			}
+		}
+		m.setLastError("xray config validation failed")
+		return fmt.Errorf("xray config validation failed: %s", lastLineOf(msg))
+	}
+
+	cmd := exec.Command(binPath, "run", "-c", confPath)
+	cmd.Env = xEnv
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
+
+	if err := cmd.Start(); err != nil {
+		m.setLastError(err.Error())
+		m.Logf("ERROR starting xray: %v", err)
+		return fmt.Errorf("failed to start xray-core: %w", err)
+	}
+
+	doneCh := make(chan error, 1)
+	go m.pipeReader(stdoutPipe)
+	go m.pipeReader(stderrPipe)
+	go func() {
+		doneCh <- cmd.Wait()
+	}()
+
+	// Wait briefly (300ms) to catch immediate port-binding or runtime startup failures.
+	select {
+	case waitErr := <-doneCh:
+		errMsg := "xray-core exited immediately after start"
+		if waitErr != nil {
+			errMsg = fmt.Sprintf("xray-core exited immediately: %v", waitErr)
+		}
+		m.setLastError(errMsg)
+		m.Logf("ERROR: %s", errMsg)
+		return errors.New(errMsg)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	m.mu.Lock()
+	m.cmd = cmd
+	m.doneCh = doneCh
+	m.startedAt = time.Now()
+	m.stopping = false
+	m.activeNodeID = activeNode.ID
+	m.activeName = activeNode.Name
+	m.lastErr = ""
+	m.lastSettings = d.Settings
+	pid := cmd.Process.Pid
+	m.mu.Unlock()
+
+	fragNote := ""
+	if d.Settings.EnableFragment {
+		fragNote = " [TLS-Fragment ON]"
+	}
+	m.Logf("Started xray-core (PID %d, GOMEMLIMIT=30MiB)%s -> [%s] %s (%s:%d)",
+		pid, fragNote, activeNode.Badge, activeNode.Name, activeNode.Address, activeNode.Port)
+
+	if d.Settings.EnableTProxy {
+		if tpErr := m.runTProxyScript(d.Settings, "start"); tpErr != nil {
+			m.Logf("WARN: TProxy script failed (%v); SOCKS5/HTTP inbounds remain active", tpErr)
+		} else {
+			m.mu.Lock()
+			m.tproxyActive = true
+			m.mu.Unlock()
+			m.Logf("Applied nftables TProxy rules (port %d, mark 0x%x)", d.Settings.TProxyPort, d.Settings.FWMark)
+		}
+	}
+
+	go m.watchProcess(cmd, doneCh, d.Settings)
+	return nil
+}
+
+func (m *XrayManager) watchProcess(cmd *exec.Cmd, doneCh chan error, settings AppSettings) {
+	waitErr := <-doneCh
+
+	m.mu.Lock()
+	if m.cmd != cmd {
+		m.mu.Unlock()
+		return
+	}
+	wasStopping := m.stopping
+	wasTProxy := m.tproxyActive
+	m.cmd = nil
+	m.doneCh = nil
+	m.stopping = false
+	m.tproxyActive = false
+	if !wasStopping {
+		if waitErr != nil {
+			m.lastErr = fmt.Sprintf("xray exited unexpectedly: %v", waitErr)
+		} else {
+			m.lastErr = "xray exited unexpectedly"
+		}
+	}
+	m.mu.Unlock()
+
+	if !wasStopping {
+		m.Logf("WARN: xray-core exited unexpectedly (%v)", waitErr)
+		if wasTProxy {
+			_ = m.runTProxyScript(settings, "stop")
+			m.Logf("Removed nftables TProxy rules after unexpected xray exit to preserve LAN internet")
+		}
+	}
+}
+
+// Stop tears down nftables TProxy rules first (zero packet-drop window) and terminates xray-core cleanly.
+func (m *XrayManager) Stop() error {
+	m.mu.Lock()
+	cmd := m.cmd
+	doneCh := m.doneCh
+	wasTProxy := m.tproxyActive
+	settings := m.lastSettings
+	if cmd == nil || cmd.Process == nil {
+		m.tproxyActive = false
+		m.mu.Unlock()
+		if wasTProxy {
+			_ = m.runTProxyScript(settings, "stop")
+		}
+		return nil
+	}
+	m.stopping = true
+	m.tproxyActive = false
+	pid := cmd.Process.Pid
+	m.mu.Unlock()
+
+	if wasTProxy {
+		if err := m.runTProxyScript(settings, "stop"); err != nil {
+			m.Logf("WARN: TProxy stop returned: %v", err)
+		} else {
+			m.Logf("Removed nftables TProxy rules")
+		}
+	}
+
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	if doneCh != nil {
+		select {
+		case <-doneCh:
+		case <-time.After(3 * time.Second):
+			_ = cmd.Process.Kill()
+			<-doneCh
+		}
+	}
+
+	m.mu.Lock()
+	if m.cmd == cmd {
+		m.cmd = nil
+		m.doneCh = nil
+		m.stopping = false
+	}
+	m.mu.Unlock()
+
+	m.Logf("Stopped xray-core (PID %d)", pid)
+	return nil
+}
+
+// Restart cleanly stops any running xray-core instance and starts a fresh one with updated AppData.
+func (m *XrayManager) Restart(d AppData) error {
+	if err := m.Stop(); err != nil {
+		return err
+	}
+	return m.Start(d)
+}
+
+func (m *XrayManager) pipeReader(r io.Reader) {
+	scanner := bufio.NewScanner(r)
+	buf := make([]byte, 0, 4096)
+	scanner.Buffer(buf, 64*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line != "" {
+			m.logs.Add(line)
+		}
+	}
+}
+
+func (m *XrayManager) runTProxyScript(s AppSettings, action string) error {
+	scriptPath := strings.TrimSpace(s.TProxyScript)
+	if scriptPath == "" {
+		return errors.New("tproxy_script path is empty")
+	}
+	st, err := os.Stat(scriptPath)
+	if err != nil || st.IsDir() {
+		return fmt.Errorf("tproxy script %q not found", scriptPath)
+	}
+	if os.Geteuid() != 0 {
+		return errors.New("root privileges required to manage nftables TProxy")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "/bin/sh", scriptPath, action)
+	cmd.Env = append(os.Environ(),
+		fmt.Sprintf("TPROXY_PORT=%d", s.TProxyPort),
+		fmt.Sprintf("XRAY_MARK=%d", s.FWMark),
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (m *XrayManager) setLastError(msg string) {
+	m.mu.Lock()
+	m.lastErr = msg
+	m.mu.Unlock()
+}
+
+func lastLineOf(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if t := strings.TrimSpace(lines[i]); t != "" {
+			return t
+		}
+	}
+	return s
+}
+
+// ============================================================================
+// TCP Ping & Real HTTP 204 Tunnel Delay Tester
+// ============================================================================
+
+// PingNodeTCP measures raw TCP handshake RTT in milliseconds (returns -1 on timeout/refusal).
+func PingNodeTCP(ctx context.Context, address string, port int, timeout time.Duration) int {
+	if address == "" || port <= 0 || port > 65535 {
+		return -1
+	}
+	if timeout <= 0 {
+		timeout = 3500 * time.Millisecond
+	}
+	target := net.JoinHostPort(stripIPv6Brackets(address), strconv.Itoa(port))
+	dialer := net.Dialer{Timeout: timeout}
+
+	start := time.Now()
+	conn, err := dialer.DialContext(ctx, "tcp", target)
+	if err != nil {
+		return -1
+	}
+	elapsed := time.Since(start).Milliseconds()
+	_ = conn.Close()
+	if elapsed < 1 {
+		return 1
+	}
+	return int(elapsed)
+}
+
+// PingNodesBatch concurrently pings a slice of nodes using at most 8 worker goroutines
+// so low-resource OpenWrt routers never exhaust file descriptors or conntrack entries.
+func PingNodesBatch(ctx context.Context, nodes []Node) map[string]int {
+	results := make(map[string]int, len(nodes))
+	if len(nodes) == 0 {
+		return results
+	}
+
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, 8)
+	)
+
+	for _, n := range nodes {
+		node := n
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			ms := PingNodeTCP(ctx, node.Address, node.Port, 3*time.Second)
+			mu.Lock()
+			results[node.ID] = ms
+			mu.Unlock()
+		}()
+	}
+
+	wg.Wait()
+	return results
+}
+
+// TestNodeRealHTTPDelay verifies whether a proxy tunnel genuinely passes internet HTTP traffic
+// by fetching http://cp.cloudflare.com/generate_204 through xray-core.
+//
+// Optimization for <64MB RAM routers:
+//   - If xray-core is already running on target.ID, it routes directly through the live local
+//     HTTP or SOCKS5 inbound (0 extra processes, <32KB RAM).
+//   - Otherwise, it serializes a single short-lived ephemeral xray-core instance on 127.0.0.1
+//     with GOGC=20 and GOMEMLIMIT=20MiB, measures the HTTP 204 round-trip, and exits immediately.
+func (m *XrayManager) TestNodeRealHTTPDelay(ctx context.Context, d AppData, target Node, testURL string) (int, error) {
+	if strings.TrimSpace(testURL) == "" {
+		testURL = DefaultRealPingURL
+	}
+
+	// Fast zero-RAM path: reuse active running xray-core instance if testing the active node.
+	m.mu.Lock()
+	isLiveTarget := m.cmd != nil && m.cmd.Process != nil && !m.stopping && m.activeNodeID == target.ID
+	liveSettings := m.lastSettings
+	m.mu.Unlock()
+
+	if isLiveTarget {
+		if liveSettings.HTTPPort > 0 {
+			proxyAddr := fmt.Sprintf("127.0.0.1:%d", liveSettings.HTTPPort)
+			return measureHTTPDelayViaProxy(ctx, proxyAddr, false, testURL, 8*time.Second)
+		}
+		if liveSettings.SocksPort > 0 {
+			proxyAddr := fmt.Sprintf("127.0.0.1:%d", liveSettings.SocksPort)
+			return measureHTTPDelayViaProxy(ctx, proxyAddr, true, testURL, 8*time.Second)
+		}
+	}
+
+	// Ephemeral path for inactive nodes or while service is stopped (strictly serialized).
+	m.realPingMu.Lock()
+	defer m.realPingMu.Unlock()
+
+	binPath, err := exec.LookPath(d.Settings.XrayBin)
+	if err != nil {
+		return -1, fmt.Errorf("xray binary not found at %q", d.Settings.XrayBin)
+	}
+
+	freeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return -1, fmt.Errorf("allocate local test port: %w", err)
+	}
+	testPort := freeLn.Addr().(*net.TCPAddr).Port
+	_ = freeLn.Close()
+
+	_, xrayMajor := DetectXrayVersion(binPath)
+	cfgBytes, err := GenerateEphemeralTestConfig(d.Settings, target, testPort, xrayMajor)
+	if err != nil {
+		return -1, err
+	}
+
+	tmpDir := filepath.Dir(d.Settings.XrayConfPath)
+	if tmpDir == "" || tmpDir == "." {
+		tmpDir = "/tmp/eshopvpn"
+	}
+	if err := os.MkdirAll(tmpDir, 0700); err != nil {
+		return -1, err
+	}
+	tmpConf := filepath.Join(tmpDir, fmt.Sprintf("realping-%d.json", testPort))
+	if err := os.WriteFile(tmpConf, cfgBytes, 0600); err != nil {
+		return -1, err
+	}
+	defer os.Remove(tmpConf)
+
+	runCtx, runCancel := context.WithTimeout(ctx, 11*time.Second)
+	defer runCancel()
+
+	cmd := exec.CommandContext(runCtx, binPath, "run", "-c", tmpConf)
+	cmd.Env = buildXrayEnv("20", "20MiB")
+	var stderrBuf strings.Builder
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		return -1, fmt.Errorf("start test xray: %w", err)
+	}
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- cmd.Wait()
+	}()
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		select {
+		case <-doneCh:
+		case <-time.After(1 * time.Second):
+		}
+	}()
+
+	proxyAddr := fmt.Sprintf("127.0.0.1:%d", testPort)
+	readyDeadline := time.Now().Add(2500 * time.Millisecond)
+	ready := false
+	for time.Now().Before(readyDeadline) {
+		select {
+		case waitErr := <-doneCh:
+			errText := lastLineOf(stderrBuf.String())
+			if errText == "" && waitErr != nil {
+				errText = waitErr.Error()
+			}
+			return -1, fmt.Errorf("xray test process exited: %s", errText)
+		default:
+		}
+		c, dErr := net.DialTimeout("tcp", proxyAddr, 100*time.Millisecond)
+		if dErr == nil {
+			_ = c.Close()
+			ready = true
+			break
+		}
+		time.Sleep(35 * time.Millisecond)
+	}
+	if !ready {
+		return -1, errors.New("timed out waiting for local xray test inbound")
+	}
+
+	return measureHTTPDelayViaProxy(runCtx, proxyAddr, false, testURL, 8*time.Second)
+}
+
+// measureHTTPDelayViaProxy sends an HTTP GET (e.g. http://cp.cloudflare.com/generate_204)
+// through either an HTTP proxy or a SOCKS5 proxy on 127.0.0.1 and returns the round-trip time in ms.
+func measureHTTPDelayViaProxy(ctx context.Context, proxyAddr string, useSocks5 bool, testURL string, timeout time.Duration) (int, error) {
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+	}
+	if useSocks5 {
+		tr.DialContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
+			return dialViaSOCKS5(dCtx, proxyAddr, addr, timeout)
+		}
+	} else {
+		pURL, err := url.Parse("http://" + proxyAddr)
+		if err != nil {
+			return -1, err
+		}
+		tr.Proxy = http.ProxyURL(pURL)
+	}
+	defer tr.CloseIdleConnections()
+
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, testURL, nil)
+	if err != nil {
+		return -1, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; OpenWrt; eshopvpn)")
+	req.Header.Set("Cache-Control", "no-cache")
+
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		return -1, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+
+	elapsed := int(time.Since(start).Milliseconds())
+	if resp.StatusCode != http.StatusNoContent && (resp.StatusCode < 200 || resp.StatusCode >= 400) {
+		return -1, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+	}
+	if elapsed < 1 {
+		elapsed = 1
+	}
+	return elapsed, nil
+}
+
+// dialViaSOCKS5 performs a zero-dependency RFC 1928 SOCKS5 CONNECT handshake (no-auth).
+func dialViaSOCKS5(ctx context.Context, socksAddr, targetAddr string, timeout time.Duration) (net.Conn, error) {
+	host, portStr, err := net.SplitHostPort(targetAddr)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return nil, fmt.Errorf("invalid target port %q", portStr)
+	}
+
+	d := net.Dialer{Timeout: timeout}
+	conn, err := d.DialContext(ctx, "tcp", socksAddr)
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+
+	// 1. Greeting: VER=5, NMETHODS=1, METHOD=0x00 (No Auth)
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	var methodResp [2]byte
+	if _, err := io.ReadFull(conn, methodResp[:]); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if methodResp[0] != 0x05 || methodResp[1] != 0x00 {
+		_ = conn.Close()
+		return nil, errors.New("SOCKS5 server rejected no-auth method")
+	}
+
+	// 2. CONNECT Request
+	req := make([]byte, 0, 7+len(host))
+	req = append(req, 0x05, 0x01, 0x00)
+	if ip := net.ParseIP(stripIPv6Brackets(host)); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			req = append(req, 0x01)
+			req = append(req, ip4...)
+		} else {
+			req = append(req, 0x04)
+			req = append(req, ip.To16()...)
+		}
+	} else {
+		if len(host) > 255 {
+			_ = conn.Close()
+			return nil, errors.New("SOCKS5 target domain exceeds 255 bytes")
+		}
+		req = append(req, 0x03, byte(len(host)))
+		req = append(req, []byte(host)...)
+	}
+	var portBytes [2]byte
+	binary.BigEndian.PutUint16(portBytes[:], uint16(port))
+	req = append(req, portBytes[:]...)
+
+	if _, err := conn.Write(req); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
+	var hdr [4]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if hdr[0] != 0x05 || hdr[1] != 0x00 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("SOCKS5 connect failed (code 0x%02x)", hdr[1])
+	}
+
+	var skip int
+	switch hdr[3] {
+	case 0x01:
+		skip = 4 + 2
+	case 0x04:
+		skip = 16 + 2
+	case 0x03:
+		var domLen [1]byte
+		if _, err := io.ReadFull(conn, domLen[:]); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		skip = int(domLen[0]) + 2
+	default:
+		_ = conn.Close()
+		return nil, fmt.Errorf("SOCKS5 unknown atyp 0x%02x", hdr[3])
+	}
+	if _, err := io.CopyN(io.Discard, conn, int64(skip)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
+	_ = conn.SetDeadline(time.Time{})
+	return conn, nil
+}
