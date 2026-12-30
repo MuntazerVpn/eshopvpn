@@ -2514,3 +2514,560 @@ func BuildNodeFromEditSpec(existing *Node, spec NodeEditSpec) (*Node, error) {
 	}
 	return node, nil
 }
+
+// ============================================================================
+// Shareable URI Exporter (Reflects Live Stored & Edited Server Fields)
+// ============================================================================
+
+type uriQueryPair struct {
+	key string
+	val string
+}
+
+type uriQueryBuilder struct {
+	pairs []uriQueryPair
+}
+
+func (b *uriQueryBuilder) Add(key, val string) {
+	if val != "" {
+		b.pairs = append(b.pairs, uriQueryPair{key: key, val: val})
+	}
+}
+
+func (b *uriQueryBuilder) Encode() string {
+	if len(b.pairs) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for i, p := range b.pairs {
+		if i > 0 {
+			sb.WriteByte('&')
+		}
+		sb.WriteString(encodeURIQueryComponent(p.key))
+		sb.WriteByte('=')
+		sb.WriteString(encodeURIQueryComponent(p.val))
+	}
+	return sb.String()
+}
+
+// encodeURIQueryComponent percent-encodes query keys/values using %20 (instead of '+')
+// for universal compatibility across v2rayN, Shadowrocket, Streisand, Nekobox, and Sing-box.
+func encodeURIQueryComponent(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
+}
+
+// encodeURIUserComponent percent-encodes a single userinfo token (UUID, password, username, method)
+// including '@', ':', '+', '#', '?', and '/'.
+func encodeURIUserComponent(s string) string {
+	enc := url.PathEscape(s)
+	enc = strings.ReplaceAll(enc, "+", "%2B")
+	enc = strings.ReplaceAll(enc, "@", "%40")
+	enc = strings.ReplaceAll(enc, ":", "%3A")
+	return enc
+}
+
+// encodeURIFragment formats the trailing #<Remark> fragment with clean RFC 3986 percent-encoding.
+func encodeURIFragment(remark string) string {
+	r := strings.TrimSpace(remark)
+	if r == "" {
+		return ""
+	}
+	return "#" + strings.ReplaceAll(url.PathEscape(r), "+", "%2B")
+}
+
+type extractedStreamParams struct {
+	netType       string
+	headerType    string
+	host          string
+	path          string
+	authority     string
+	serviceName   string
+	grpcMulti     bool
+	xhttpMode     string
+	kcpSeed       string
+	security      string
+	sni           string
+	fp            string
+	alpn          string
+	allowInsecure bool
+	pbk           string
+	sid           string
+	spx           string
+	pqv           string
+}
+
+func extractStreamShareParams(ss *StreamSettings) extractedStreamParams {
+	p := extractedStreamParams{
+		netType:  "tcp",
+		security: "none",
+	}
+	if ss == nil {
+		return p
+	}
+
+	switch strings.ToLower(strings.TrimSpace(ss.Network)) {
+	case "ws", "websocket":
+		p.netType = "ws"
+		p.path = "/"
+		if ss.WSSettings != nil {
+			p.host = strings.TrimSpace(ss.WSSettings.Host)
+			if p.host == "" && ss.WSSettings.Headers != nil {
+				p.host = strings.TrimSpace(ss.WSSettings.Headers["Host"])
+			}
+			if strings.TrimSpace(ss.WSSettings.Path) != "" {
+				p.path = strings.TrimSpace(ss.WSSettings.Path)
+			}
+		}
+	case "httpupgrade":
+		p.netType = "httpupgrade"
+		p.path = "/"
+		if ss.HTTPUpgradeSettings != nil {
+			p.host = strings.TrimSpace(ss.HTTPUpgradeSettings.Host)
+			if strings.TrimSpace(ss.HTTPUpgradeSettings.Path) != "" {
+				p.path = strings.TrimSpace(ss.HTTPUpgradeSettings.Path)
+			}
+		}
+	case "grpc", "gun":
+		p.netType = "grpc"
+		if ss.GRPCSettings != nil {
+			p.authority = strings.TrimSpace(ss.GRPCSettings.Authority)
+			p.host = p.authority
+			p.serviceName = strings.TrimSpace(ss.GRPCSettings.ServiceName)
+			p.path = p.serviceName
+			p.grpcMulti = ss.GRPCSettings.MultiMode
+		}
+	case "xhttp", "splithttp":
+		p.netType = "xhttp"
+		p.path = "/"
+		if ss.XHTTPSettings != nil {
+			if h, ok := ss.XHTTPSettings["host"].(string); ok {
+				p.host = strings.TrimSpace(h)
+			}
+			if pt, ok := ss.XHTTPSettings["path"].(string); ok && strings.TrimSpace(pt) != "" {
+				p.path = strings.TrimSpace(pt)
+			}
+			if m, ok := ss.XHTTPSettings["mode"].(string); ok {
+				p.xhttpMode = strings.TrimSpace(m)
+			}
+		}
+	case "http", "h2":
+		p.netType = "h2"
+		p.path = "/"
+		if ss.HTTPSettings != nil {
+			if len(ss.HTTPSettings.Host) > 0 {
+				p.host = strings.Join(ss.HTTPSettings.Host, ",")
+			}
+			if strings.TrimSpace(ss.HTTPSettings.Path) != "" {
+				p.path = strings.TrimSpace(ss.HTTPSettings.Path)
+			}
+		}
+	case "kcp", "mkcp":
+		p.netType = "kcp"
+		if ss.KCPSettings != nil {
+			p.kcpSeed = strings.TrimSpace(ss.KCPSettings.Seed)
+			p.path = p.kcpSeed
+			if ss.KCPSettings.Header != nil {
+				if ht := strings.ToLower(strings.TrimSpace(ss.KCPSettings.Header.Type)); ht != "" && ht != "none" {
+					p.headerType = ht
+				}
+				p.host = strings.TrimSpace(ss.KCPSettings.Header.Domain)
+			}
+		}
+	default:
+		p.netType = "tcp"
+		if ss.TCPSettings != nil && ss.TCPSettings.Header != nil && strings.EqualFold(ss.TCPSettings.Header.Type, "http") {
+			p.headerType = "http"
+			if req := ss.TCPSettings.Header.Request; req != nil {
+				if len(req.Headers["Host"]) > 0 {
+					p.host = strings.Join(req.Headers["Host"], ",")
+				}
+				if len(req.Path) > 0 {
+					p.path = strings.Join(req.Path, ",")
+				}
+			}
+		}
+	}
+
+	switch strings.ToLower(strings.TrimSpace(ss.Security)) {
+	case "tls", "xtls":
+		p.security = "tls"
+		if ss.TLSSettings != nil {
+			p.sni = strings.TrimSpace(ss.TLSSettings.ServerName)
+			fp := strings.TrimSpace(ss.TLSSettings.Fingerprint)
+			if !strings.EqualFold(fp, "none") {
+				p.fp = fp
+			}
+			if len(ss.TLSSettings.ALPN) > 0 {
+				p.alpn = strings.Join(ss.TLSSettings.ALPN, ",")
+			}
+			p.allowInsecure = ss.TLSSettings.AllowInsecure
+		}
+	case "reality":
+		p.security = "reality"
+		if ss.RealitySettings != nil {
+			p.sni = strings.TrimSpace(ss.RealitySettings.ServerName)
+			fp := strings.TrimSpace(ss.RealitySettings.Fingerprint)
+			if !strings.EqualFold(fp, "none") {
+				p.fp = fp
+			}
+			p.pbk = strings.TrimSpace(ss.RealitySettings.PublicKey)
+			p.sid = strings.TrimSpace(ss.RealitySettings.ShortID)
+			p.spx = strings.TrimSpace(ss.RealitySettings.SpiderX)
+			p.pqv = strings.TrimSpace(ss.RealitySettings.MLDSA65Verify)
+		}
+	default:
+		p.security = "none"
+	}
+
+	return p
+}
+
+func appendStandardStreamQuery(qb *uriQueryBuilder, sp extractedStreamParams, includeEncryption string, flow string) {
+	if includeEncryption != "" {
+		qb.Add("encryption", includeEncryption)
+	}
+	if flow != "" {
+		qb.Add("flow", flow)
+	}
+	qb.Add("security", sp.security)
+	qb.Add("type", sp.netType)
+
+	switch sp.netType {
+	case "grpc":
+		qb.Add("serviceName", sp.serviceName)
+		qb.Add("authority", sp.authority)
+		if sp.grpcMulti {
+			qb.Add("mode", "multi")
+		} else if sp.serviceName != "" {
+			qb.Add("mode", "gun")
+		}
+	case "kcp":
+		qb.Add("headerType", sp.headerType)
+		qb.Add("host", sp.host)
+		qb.Add("seed", sp.kcpSeed)
+	default:
+		qb.Add("headerType", sp.headerType)
+		if sp.netType == "xhttp" && sp.xhttpMode != "" && sp.xhttpMode != "auto" {
+			qb.Add("mode", sp.xhttpMode)
+		}
+		qb.Add("host", sp.host)
+		qb.Add("path", sp.path)
+	}
+
+	switch sp.security {
+	case "tls":
+		qb.Add("sni", sp.sni)
+		qb.Add("fp", sp.fp)
+		qb.Add("alpn", sp.alpn)
+		if sp.allowInsecure {
+			qb.Add("allowInsecure", "1")
+			qb.Add("insecure", "1")
+		}
+	case "reality":
+		qb.Add("sni", sp.sni)
+		qb.Add("fp", sp.fp)
+		qb.Add("pbk", sp.pbk)
+		qb.Add("sid", sp.sid)
+		qb.Add("spx", sp.spx)
+		qb.Add("pqv", sp.pqv)
+	}
+}
+
+type vmessShareJSON struct {
+	V             string `json:"v"`
+	PS            string `json:"ps"`
+	Add           string `json:"add"`
+	Port          string `json:"port"`
+	ID            string `json:"id"`
+	Aid           string `json:"aid"`
+	Scy           string `json:"scy"`
+	Net           string `json:"net"`
+	Type          string `json:"type"`
+	Host          string `json:"host"`
+	Path          string `json:"path"`
+	TLS           string `json:"tls"`
+	SNI           string `json:"sni"`
+	ALPN          string `json:"alpn"`
+	FP            string `json:"fp"`
+	Authority     string `json:"authority,omitempty"`
+	ServiceName   string `json:"serviceName,omitempty"`
+	AllowInsecure bool   `json:"allowInsecure,omitempty"`
+}
+
+// BuildShareURI generates a standard shareable proxy URI (vless://, vmess://, trojan://,
+// ss://, wireguard://, socks://, http://, https://) directly from the Node's current stored
+// fields so any edits made via the Web UI Edit screen are reflected immediately.
+func BuildShareURI(n Node) (string, error) {
+	proto := strings.ToLower(strings.TrimSpace(firstNonEmpty(n.Protocol, n.Outbound.Protocol)))
+	addr := stripIPv6Brackets(strings.TrimSpace(n.Address))
+	port := n.Port
+	remark := strings.TrimSpace(n.Name)
+	sp := extractStreamShareParams(n.Outbound.StreamSettings)
+
+	switch proto {
+	case "vless":
+		var cfg VLESSOutboundSettings
+		if err := json.Unmarshal(n.Outbound.Settings, &cfg); err != nil || len(cfg.VNext) == 0 || len(cfg.VNext[0].Users) == 0 {
+			return "", errors.New("invalid VLESS outbound settings")
+		}
+		srv := cfg.VNext[0]
+		usr := srv.Users[0]
+		if addr == "" {
+			addr = stripIPv6Brackets(strings.TrimSpace(srv.Address))
+		}
+		if port <= 0 {
+			port = srv.Port
+		}
+		if addr == "" || port <= 0 || strings.TrimSpace(usr.ID) == "" {
+			return "", errors.New("VLESS node missing address, port, or UUID")
+		}
+
+		var qb uriQueryBuilder
+		appendStandardStreamQuery(&qb, sp, firstNonEmpty(strings.TrimSpace(usr.Encryption), "none"), strings.TrimSpace(usr.Flow))
+
+		hostPort := net.JoinHostPort(addr, strconv.Itoa(port))
+		return fmt.Sprintf("vless://%s@%s?%s%s",
+			encodeURIUserComponent(strings.TrimSpace(usr.ID)),
+			hostPort,
+			qb.Encode(),
+			encodeURIFragment(remark),
+		), nil
+
+	case "trojan":
+		var cfg TrojanOutboundSettings
+		if err := json.Unmarshal(n.Outbound.Settings, &cfg); err != nil || len(cfg.Servers) == 0 {
+			return "", errors.New("invalid Trojan outbound settings")
+		}
+		srv := cfg.Servers[0]
+		if addr == "" {
+			addr = stripIPv6Brackets(strings.TrimSpace(srv.Address))
+		}
+		if port <= 0 {
+			port = srv.Port
+		}
+		if addr == "" || port <= 0 || srv.Password == "" {
+			return "", errors.New("Trojan node missing address, port, or password")
+		}
+
+		var qb uriQueryBuilder
+		appendStandardStreamQuery(&qb, sp, "", "")
+
+		hostPort := net.JoinHostPort(addr, strconv.Itoa(port))
+		return fmt.Sprintf("trojan://%s@%s?%s%s",
+			encodeURIUserComponent(srv.Password),
+			hostPort,
+			qb.Encode(),
+			encodeURIFragment(remark),
+		), nil
+
+	case "vmess":
+		var cfg VMessOutboundSettings
+		if err := json.Unmarshal(n.Outbound.Settings, &cfg); err != nil || len(cfg.VNext) == 0 || len(cfg.VNext[0].Users) == 0 {
+			return "", errors.New("invalid VMess outbound settings")
+		}
+		srv := cfg.VNext[0]
+		usr := srv.Users[0]
+		if addr == "" {
+			addr = stripIPv6Brackets(strings.TrimSpace(srv.Address))
+		}
+		if port <= 0 {
+			port = srv.Port
+		}
+		if addr == "" || port <= 0 || strings.TrimSpace(usr.ID) == "" {
+			return "", errors.New("VMess node missing address, port, or UUID")
+		}
+
+		hdrType := "none"
+		switch sp.netType {
+		case "tcp":
+			if sp.headerType == "http" {
+				hdrType = "http"
+			}
+		case "grpc":
+			if sp.grpcMulti {
+				hdrType = "multi"
+			} else {
+				hdrType = "gun"
+			}
+		case "kcp":
+			if sp.headerType != "" {
+				hdrType = sp.headerType
+			}
+		case "xhttp":
+			if sp.xhttpMode != "" && sp.xhttpMode != "auto" {
+				hdrType = sp.xhttpMode
+			}
+		}
+
+		tlsField := ""
+		var sniField, alpnField, fpField string
+		var insecureField bool
+		if sp.security == "tls" {
+			tlsField = "tls"
+			sniField = sp.sni
+			alpnField = sp.alpn
+			fpField = sp.fp
+			insecureField = sp.allowInsecure
+		} else if sp.security == "reality" {
+			tlsField = "reality"
+			sniField = sp.sni
+			fpField = sp.fp
+		}
+
+		vj := vmessShareJSON{
+			V:             "2",
+			PS:            remark,
+			Add:           addr,
+			Port:          strconv.Itoa(port),
+			ID:            strings.TrimSpace(usr.ID),
+			Aid:           strconv.Itoa(usr.AlterID),
+			Scy:           normalizeVMessCipher(firstNonEmpty(usr.Security, "auto")),
+			Net:           sp.netType,
+			Type:          hdrType,
+			Host:          sp.host,
+			Path:          sp.path,
+			TLS:           tlsField,
+			SNI:           sniField,
+			ALPN:          alpnField,
+			FP:            fpField,
+			AllowInsecure: insecureField,
+		}
+		if sp.netType == "grpc" {
+			vj.Authority = sp.authority
+			vj.ServiceName = sp.serviceName
+		}
+
+		rawJSON, err := json.Marshal(vj)
+		if err != nil {
+			return "", err
+		}
+		return "vmess://" + base64.StdEncoding.EncodeToString(rawJSON), nil
+
+	case "shadowsocks":
+		var cfg ShadowsocksOutboundSettings
+		if err := json.Unmarshal(n.Outbound.Settings, &cfg); err != nil || len(cfg.Servers) == 0 {
+			return "", errors.New("invalid Shadowsocks outbound settings")
+		}
+		srv := cfg.Servers[0]
+		if addr == "" {
+			addr = stripIPv6Brackets(strings.TrimSpace(srv.Address))
+		}
+		if port <= 0 {
+			port = srv.Port
+		}
+		method := strings.TrimSpace(srv.Method)
+		if addr == "" || port <= 0 || method == "" {
+			return "", errors.New("Shadowsocks node missing address, port, or cipher method")
+		}
+
+		var userInfo string
+		if strings.HasPrefix(strings.ToLower(method), "2022-") {
+			encPass := strings.ReplaceAll(url.PathEscape(srv.Password), "+", "%2B")
+			encPass = strings.ReplaceAll(encPass, "@", "%40")
+			userInfo = encodeURIUserComponent(method) + ":" + encPass
+		} else {
+			userInfo = base64.RawURLEncoding.EncodeToString([]byte(method + ":" + srv.Password))
+		}
+
+		var qb uriQueryBuilder
+		hasCustomStream := sp.netType != "tcp" || sp.headerType != "" || sp.security != "none"
+		if hasCustomStream {
+			appendStandardStreamQuery(&qb, sp, "", "")
+		}
+		if srv.UoT {
+			qb.Add("uot", "1")
+		}
+
+		hostPort := net.JoinHostPort(addr, strconv.Itoa(port))
+		if qs := qb.Encode(); qs != "" {
+			return fmt.Sprintf("ss://%s@%s?%s%s", userInfo, hostPort, qs, encodeURIFragment(remark)), nil
+		}
+		return fmt.Sprintf("ss://%s@%s%s", userInfo, hostPort, encodeURIFragment(remark)), nil
+
+	case "wireguard":
+		var cfg WireGuardOutboundSettings
+		if err := json.Unmarshal(n.Outbound.Settings, &cfg); err != nil || len(cfg.Peers) == 0 {
+			return "", errors.New("invalid WireGuard outbound settings")
+		}
+		peer := cfg.Peers[0]
+		if addr == "" || port <= 0 {
+			if h, p, sErr := splitHostPortStrict(peer.Endpoint); sErr == nil {
+				if addr == "" {
+					addr = h
+				}
+				if port <= 0 {
+					port = p
+				}
+			}
+		}
+		if addr == "" || port <= 0 || strings.TrimSpace(cfg.SecretKey) == "" {
+			return "", errors.New("WireGuard node missing endpoint or private key")
+		}
+
+		var qb uriQueryBuilder
+		qb.Add("publickey", strings.TrimSpace(peer.PublicKey))
+		qb.Add("psk", strings.TrimSpace(peer.PreSharedKey))
+		if len(cfg.Address) > 0 {
+			qb.Add("address", strings.Join(cfg.Address, ","))
+		}
+		if cfg.MTU > 0 {
+			qb.Add("mtu", strconv.Itoa(cfg.MTU))
+		}
+		if peer.KeepAlive > 0 {
+			qb.Add("keepalive", strconv.Itoa(peer.KeepAlive))
+		}
+		if len(cfg.Reserved) == 3 {
+			qb.Add("reserved", fmt.Sprintf("%d,%d,%d", cfg.Reserved[0], cfg.Reserved[1], cfg.Reserved[2]))
+		}
+
+		hostPort := net.JoinHostPort(addr, strconv.Itoa(port))
+		return fmt.Sprintf("wireguard://%s@%s?%s%s",
+			encodeURIUserComponent(strings.TrimSpace(cfg.SecretKey)),
+			hostPort,
+			qb.Encode(),
+			encodeURIFragment(remark),
+		), nil
+
+	case "socks", "http":
+		var cfg ProxyServerOutboundSettings
+		if err := json.Unmarshal(n.Outbound.Settings, &cfg); err != nil || len(cfg.Servers) == 0 {
+			return "", fmt.Errorf("invalid %s outbound settings", proto)
+		}
+		srv := cfg.Servers[0]
+		if addr == "" {
+			addr = stripIPv6Brackets(strings.TrimSpace(srv.Address))
+		}
+		if port <= 0 {
+			port = srv.Port
+		}
+		if addr == "" || port <= 0 {
+			return "", fmt.Errorf("%s node missing address or port", proto)
+		}
+
+		scheme := proto
+		if proto == "http" && sp.security == "tls" {
+			scheme = "https"
+		}
+
+		authPrefix := ""
+		if len(srv.Users) > 0 && (srv.Users[0].User != "" || srv.Users[0].Pass != "") {
+			authPrefix = encodeURIUserComponent(srv.Users[0].User) + ":" + encodeURIUserComponent(srv.Users[0].Pass) + "@"
+		}
+
+		var qb uriQueryBuilder
+		if (proto == "socks" && (sp.netType != "tcp" || sp.security != "none")) ||
+			(proto == "http" && sp.security == "tls" && (sp.sni != "" || sp.allowInsecure)) {
+			appendStandardStreamQuery(&qb, sp, "", "")
+		}
+
+		hostPort := net.JoinHostPort(addr, strconv.Itoa(port))
+		if qs := qb.Encode(); qs != "" {
+			return fmt.Sprintf("%s://%s%s?%s%s", scheme, authPrefix, hostPort, qs, encodeURIFragment(remark)), nil
+		}
+		return fmt.Sprintf("%s://%s%s%s", scheme, authPrefix, hostPort, encodeURIFragment(remark)), nil
+
+	default:
+		return "", fmt.Errorf("share URI export is not supported for protocol %q", proto)
+	}
+}
+

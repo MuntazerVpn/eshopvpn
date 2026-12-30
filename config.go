@@ -63,9 +63,6 @@ type AppSettings struct {
 	TProxyScript     string   `json:"tproxy_script"`
 	EnableTProxy     bool     `json:"enable_tproxy"`
 	TProxyPort       int      `json:"tproxy_port"`
-	SocksPort        int      `json:"socks_port"`
-	HTTPPort         int      `json:"http_port"`
-	LANAccess        bool     `json:"lan_access"`
 	FWMark           int      `json:"fwmark"` // SO_MARK stamped on Xray egress sockets (default 255 / 0xff)
 	LogLevel         string   `json:"log_level"`
 	AutoStart        bool     `json:"auto_start"`
@@ -101,9 +98,6 @@ func DefaultSettings() AppSettings {
 		TProxyScript:     "/etc/eshopvpn/tproxy.sh",
 		EnableTProxy:     true,
 		TProxyPort:       12345,
-		SocksPort:        10808,
-		HTTPPort:         10809,
-		LANAccess:        true,
 		FWMark:           255,
 		LogLevel:         "warning",
 		AutoStart:        true,
@@ -314,12 +308,6 @@ func sanitizeSettings(s *AppSettings) {
 	}
 	if s.TProxyPort <= 0 || s.TProxyPort > 65535 {
 		s.TProxyPort = def.TProxyPort
-	}
-	if s.SocksPort <= 0 || s.SocksPort > 65535 {
-		s.SocksPort = def.SocksPort
-	}
-	if s.HTTPPort < 0 || s.HTTPPort > 65535 {
-		s.HTTPPort = def.HTTPPort
 	}
 	if s.FWMark <= 0 || s.FWMark > 65535 {
 		s.FWMark = def.FWMark
@@ -584,21 +572,14 @@ func GenerateXrayConfig(d AppData, xrayMajorVersion int) ([]byte, *Node, error) 
 	s := d.Settings
 	sanitizeSettings(&s)
 
-	listenHost := "127.0.0.1"
-	if s.LANAccess {
-		listenHost = "0.0.0.0"
-	}
-
 	sniff := &XraySniffing{
 		Enabled:      true,
 		DestOverride: []string{"http", "tls"},
 		RouteOnly:    true,
 	}
 
-	var inbounds []XrayInbound
-
-	// 1. Native nftables TProxy Inbound (TCP + UDP including DNS).
-	inbounds = append(inbounds, XrayInbound{
+	// Single native nftables TProxy Inbound (TCP + UDP including DNS).
+	inbounds := []XrayInbound{{
 		Tag:      "tproxy-in",
 		Listen:   "0.0.0.0",
 		Port:     s.TProxyPort,
@@ -616,36 +597,7 @@ func GenerateXrayConfig(d AppData, xrayMajorVersion int) ([]byte, *Node, error) 
 				TCPKeepAliveIdle: 300,
 			},
 		},
-	})
-
-	// 2. Local/LAN SOCKS5 Inbound (with UDP Associate).
-	if s.SocksPort > 0 {
-		inbounds = append(inbounds, XrayInbound{
-			Tag:      "socks-in",
-			Listen:   listenHost,
-			Port:     s.SocksPort,
-			Protocol: "socks",
-			Settings: map[string]any{
-				"auth": "noauth",
-				"udp":  true,
-			},
-			Sniffing: sniff,
-		})
-	}
-
-	// 3. Local/LAN HTTP Proxy Inbound (also used for zero-overhead Real HTTP 204 Delay Tests).
-	if s.HTTPPort > 0 && s.HTTPPort != s.SocksPort && s.HTTPPort != s.TProxyPort {
-		inbounds = append(inbounds, XrayInbound{
-			Tag:      "http-in",
-			Listen:   listenHost,
-			Port:     s.HTTPPort,
-			Protocol: "http",
-			Settings: map[string]any{
-				"allowTransparent": false,
-			},
-			Sniffing: sniff,
-		})
-	}
+	}}
 
 	// --- Outbounds ---
 	proxyOutbound := NormalizeOutboundForXrayVersion(activeNode.Outbound, xrayMajorVersion, s.FWMark, s.EnableFragment)
@@ -720,15 +672,11 @@ func GenerateXrayConfig(d AppData, xrayMajorVersion int) ([]byte, *Node, error) 
 		OutboundTag: "direct",
 	})
 
-	// Intercept WAN port 53 DNS queries from TProxy / SOCKS clients so Xray resolves them
+	// Intercept WAN port 53 DNS queries from TProxy clients so Xray resolves them
 	// via the configured DNS servers (IPv4 or DoH, e.g. Cloudflare / AdGuard AdBlock / Quad9).
-	dnsInboundTags := []string{"tproxy-in"}
-	if s.SocksPort > 0 {
-		dnsInboundTags = append(dnsInboundTags, "socks-in")
-	}
 	rules = append(rules, XrayRoutingRule{
 		Type:        "field",
-		InboundTag:  dnsInboundTags,
+		InboundTag:  []string{"tproxy-in"},
 		Port:        "53",
 		OutboundTag: "dns-out",
 	})

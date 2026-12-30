@@ -775,3 +775,338 @@ done
 		t.Fatalf("invalid DNS request must not disrupt running xray-core instance")
 	}
 }
+
+func TestShareURIExportAndEditPreservation(t *testing.T) {
+	// 1. VLESS WS + TLS + AllowInsecure + ALPN http/1.1 + Fingerprint
+	vlessOrig := "vless://b831381d-6324-4d53-ad4f-8cda48b30811@104.16.1.1:443?allowInsecure=1&host=cdn.example.com&encryption=none&security=tls&insecure=1&alpn=http%2F1.1&path=%2Fws%3Fed%3D2048&type=ws&sni=sni.example.com&fp=chrome#My-VLESS"
+	nVLESS, err := ParseLink(vlessOrig, "manual")
+	if err != nil {
+		t.Fatalf("parse vless failed: %v", err)
+	}
+	sharedVLESS, err := BuildShareURI(*nVLESS)
+	if err != nil {
+		t.Fatalf("BuildShareURI vless failed: %v", err)
+	}
+	for _, wantSub := range []string{
+		"vless://b831381d-6324-4d53-ad4f-8cda48b30811@104.16.1.1:443?",
+		"encryption=none",
+		"security=tls",
+		"type=ws",
+		"host=cdn.example.com",
+		"path=%2Fws%3Fed%3D2048",
+		"sni=sni.example.com",
+		"fp=chrome",
+		"alpn=http%2F1.1",
+		"allowInsecure=1",
+		"insecure=1",
+		"#My-VLESS",
+	} {
+		if !strings.Contains(sharedVLESS, wantSub) {
+			t.Fatalf("exported VLESS URI %q missing expected token %q", sharedVLESS, wantSub)
+		}
+	}
+	rtVLESS, err := ParseLink(sharedVLESS, "manual")
+	if err != nil || rtVLESS.Name != "My-VLESS" || !rtVLESS.Outbound.StreamSettings.TLSSettings.AllowInsecure ||
+		rtVLESS.Outbound.StreamSettings.WSSettings.Host != "cdn.example.com" {
+		t.Fatalf("round-trip VLESS mismatch: err=%v node=%+v", err, rtVLESS)
+	}
+
+	// 2. VLESS TCP + XTLS-Vision + Reality (flow, pbk, sid, spx)
+	vlessReality := "vless://b831381d-6324-4d53-ad4f-8cda48b30811@198.51.100.10:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM&sid=a1b2c3d4&spx=%2Fspider&type=tcp#Reality+Fast"
+	nReal, err := ParseLink(vlessReality, "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedReal, err := BuildShareURI(*nReal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wantSub := range []string{
+		"flow=xtls-rprx-vision",
+		"security=reality",
+		"pbk=cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM",
+		"sid=a1b2c3d4",
+		"spx=%2Fspider",
+	} {
+		if !strings.Contains(sharedReal, wantSub) {
+			t.Fatalf("exported Reality URI %q missing %q", sharedReal, wantSub)
+		}
+	}
+	rtReal, err := ParseLink(sharedReal, "manual")
+	if err != nil || rtReal.Name != "Reality+Fast" ||
+		rtReal.Outbound.StreamSettings.RealitySettings.PublicKey != "cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM" ||
+		rtReal.Outbound.StreamSettings.RealitySettings.ShortID != "a1b2c3d4" ||
+		rtReal.Outbound.StreamSettings.RealitySettings.SpiderX != "/spider" {
+		t.Fatalf("round-trip Reality mismatch: err=%v", err)
+	}
+
+	// 3. Trojan, VMess, Classic Shadowsocks, and Shadowsocks-2022 round-trips
+	key16 := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	vmessSample := "vmess://" + base64.StdEncoding.EncodeToString([]byte(`{"v":"2","ps":"VMess Node","add":"172.67.1.2","port":"443","id":"27848739-7e62-4138-9fd3-098a63964b6b","aid":"0","scy":"auto","net":"ws","type":"none","host":"vm.host.io","path":"/v2","tls":"tls","sni":"vm.sni.io","alpn":"h2,http/1.1","fp":"firefox","allowInsecure":true}`))
+	cases := []string{
+		"trojan://p%40ss%3Aword123@104.18.2.2:443?type=httpupgrade&security=tls&host=tr.example.com&sni=sni.tr.example.com&fp=safari&alpn=http%2F1.1&allowInsecure=1&path=%2Fup#Trojan%20Server",
+		vmessSample,
+		"ss://" + base64.RawURLEncoding.EncodeToString([]byte("chacha20-ietf-poly1305:mySecretPass!")) + "@203.0.113.8:8388#Classic-SS",
+		fmt.Sprintf("ss://2022-blake3-aes-128-gcm:%s@203.0.113.9:8388#Modern-SS2022", key16),
+	}
+	for _, rawLink := range cases {
+		parsedNode, pErr := ParseLink(rawLink, "manual")
+		if pErr != nil {
+			t.Fatalf("ParseLink(%q) failed: %v", rawLink, pErr)
+		}
+		exported, eErr := BuildShareURI(*parsedNode)
+		if eErr != nil {
+			t.Fatalf("BuildShareURI(%s) failed: %v", parsedNode.Protocol, eErr)
+		}
+		reParsed, rErr := ParseLink(exported, "manual")
+		if rErr != nil {
+			t.Fatalf("re-parse exported %s URI %q failed: %v", parsedNode.Protocol, exported, rErr)
+		}
+		if reParsed.Protocol != parsedNode.Protocol || reParsed.Address != parsedNode.Address ||
+			reParsed.Port != parsedNode.Port || reParsed.Name != parsedNode.Name {
+			t.Fatalf("round-trip metadata mismatch for %s: got %+v want %+v", parsedNode.Protocol, reParsed, parsedNode)
+		}
+	}
+
+	// 4. End-to-end API test: Import -> Edit via /api/nodes/save -> Export via /api/nodes/share must reflect edits
+	store, err := LoadDataStore(filepath.Join(t.TempDir(), "data.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &AppServer{store: store, xray: NewXrayManager(), activePort: 2017}
+	ts := httptest.NewServer(srv.buildRoutes())
+	defer ts.Close()
+
+	impPayload, _ := json.Marshal(map[string]string{"input": vlessOrig})
+	impResp, err := http.Post(ts.URL+"/api/import", "application/json", bytes.NewReader(impPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = impResp.Body.Close()
+	nodeID := store.Snapshot().Nodes[0].ID
+
+	editSpec := ExtractNodeEditSpec(store.Snapshot().Nodes[0])
+	editSpec.Remarks = "Edited-BugHost"
+	editSpec.Address = "104.21.88.99"
+	editSpec.Port = 8443
+	editSpec.Host = "new-bug.isp.example"
+	editSpec.SNI = "new-sni.isp.example"
+	editSpec.Path = "/new-ws"
+	editSpec.ALPN = []string{"http/1.1"}
+	editSpec.AllowInsecure = true
+	editSpec.Fingerprint = "firefox"
+
+	saveBytes, _ := json.Marshal(editSpec)
+	saveResp, err := http.Post(ts.URL+"/api/nodes/save", "application/json", bytes.NewReader(saveBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = saveResp.Body.Close()
+
+	shareResp, err := http.Get(ts.URL + "/api/nodes/share?id=" + nodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shareBody struct {
+		OK  bool   `json:"ok"`
+		URI string `json:"uri"`
+	}
+	_ = json.NewDecoder(shareResp.Body).Decode(&shareBody)
+	_ = shareResp.Body.Close()
+	if shareResp.StatusCode != http.StatusOK || !shareBody.OK {
+		t.Fatalf("GET /api/nodes/share failed: status=%d body=%+v", shareResp.StatusCode, shareBody)
+	}
+	for _, editedToken := range []string{
+		"@104.21.88.99:8443?",
+		"host=new-bug.isp.example",
+		"sni=new-sni.isp.example",
+		"path=%2Fnew-ws",
+		"fp=firefox",
+		"alpn=http%2F1.1",
+		"allowInsecure=1",
+		"#Edited-BugHost",
+	} {
+		if !strings.Contains(shareBody.URI, editedToken) {
+			t.Fatalf("shared URI after Edit did not reflect edited field %q: %s", editedToken, shareBody.URI)
+		}
+	}
+}
+
+func TestTProxyOnlyInboundsAndLegacySettingsCompat(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 1. Legacy data.json containing old socks_port/http_port/lan_access & camelCase variants must load without error
+	legacyFile := filepath.Join(tmpDir, "legacy.json")
+	legacyContent := `{
+		"active_node_id": "",
+		"settings": {
+			"listen_addr": "0.0.0.0:2017",
+			"tproxy_port": 12345,
+			"socks_port": 10808,
+			"http_port": 10809,
+			"lan_access": true,
+			"socksPort": 10808,
+			"httpPort": 10809,
+			"allowLan": true
+		},
+		"subscriptions": [],
+		"nodes": []
+	}`
+	if err := os.WriteFile(legacyFile, []byte(legacyContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := LoadDataStore(legacyFile)
+	if err != nil {
+		t.Fatalf("expected legacy config with removed SOCKS/HTTP fields to load cleanly, got: %v", err)
+	}
+
+	node, err := ParseLink("vless://b831381d-6324-4d53-ad4f-8cda48b30811@104.16.1.1:443?type=ws&security=tls&sni=example.com#TProxyOnly", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Update(true, func(d *AppData) error {
+		d.Nodes = []Node{*node}
+		d.ActiveNodeID = node.ID
+		return nil
+	})
+
+	// 2. Generated xray-config.json must contain ONLY tproxy-in on port 12345 (no socks or http inbound)
+	cfgBytes, _, err := GenerateXrayConfig(store.Snapshot(), 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg XrayFullConfig
+	if err := json.Unmarshal(cfgBytes, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Inbounds) != 1 || cfg.Inbounds[0].Tag != "tproxy-in" || cfg.Inbounds[0].Port != 12345 || cfg.Inbounds[0].Protocol != "dokodemo-door" {
+		t.Fatalf("expected single tproxy-in inbound on port 12345, got %+v", cfg.Inbounds)
+	}
+	if strings.Contains(string(cfgBytes), "socks-in") || strings.Contains(string(cfgBytes), "http-in") {
+		t.Fatalf("generated xray-config.json must not contain socks-in or http-in:\n%s", string(cfgBytes))
+	}
+
+	// 3. Verify Web UI HTML has Share modal, Copy fallback, Live Traffic widget, and no manual SOCKS/HTTP settings
+	srv := &AppServer{store: store, xray: NewXrayManager(), activePort: 2017}
+	ts := httptest.NewServer(srv.buildRoutes())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	htmlBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	html := string(htmlBytes)
+
+	for _, mustHave := range []string{
+		"openShareModal(",
+		"Copy Link",
+		"execCommand('copy')",
+		"Copied!",
+		"Live Traffic",
+		"/api/traffic",
+		"document.visibilityState === 'visible'",
+		"Total ↓",
+		"Total ↑",
+	} {
+		if !strings.Contains(html, mustHave) {
+			t.Fatalf("Web UI missing expected element %q", mustHave)
+		}
+	}
+	for _, mustNotHave := range []string{
+		"Allow LAN SOCKS5",
+		"setLANAccess",
+		"setSocksPort",
+		"setHTTPPort",
+		"10808",
+		"10809",
+	} {
+		if strings.Contains(html, mustNotHave) {
+			t.Fatalf("Web UI must not contain removed SOCKS5/HTTP element %q", mustNotHave)
+		}
+	}
+}
+
+func TestOnDemandWANTrafficDetectionAndEndpoint(t *testing.T) {
+	tmpDir := t.TempDir()
+	devPath := filepath.Join(tmpDir, "dev")
+	routePath := filepath.Join(tmpDir, "route")
+
+	// Include >4GiB counters and no-space-after-colon formatting to verify robust 64-bit /proc/net/dev parsing
+	devContent := `Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 50000      120    0    0    0     0          0         0    50000      120    0    0    0     0       0          0
+br-lan: 104857600 9000    0    0    0     0          0         0 209715200    9500    0    0    0     0       0          0
+  eth0: 5368709120 40000  0    0    0     0          0         0 1073741824  30000    0    0    0     0       0          0
+pppoe-wan:8589934592 80000 0   0    0     0          0         0 2147483648  60000    0    0    0     0       0          0
+`
+	if err := os.WriteFile(devPath, []byte(devContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default route points to eth0 (metric 10) vs pppoe-wan (metric 5) -> must pick lowest-metric active default route pppoe-wan
+	routeContent := `Iface	Destination	Gateway 	Flags	RefCnt	Use	Metric	Mask		MTU	Window	IRTT
+br-lan	001FA8C0	00000000	0001	0	0	0	00FFFFFF	0	0	0
+eth0	00000000	0101A8C0	0003	0	0	10	00000000	0	0	0
+pppoe-wan	00000000	010010AC	0003	0	0	5	00000000	0	0	0
+`
+	if err := os.WriteFile(routePath, []byte(routeContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	sample, err := readWANTrafficFromProc(routePath, devPath)
+	if err != nil {
+		t.Fatalf("readWANTrafficFromProc failed: %v", err)
+	}
+	if !sample.OK || sample.Interface != "pppoe-wan" || sample.RxBytes != 8589934592 || sample.TxBytes != 2147483648 || sample.TimestampMs <= 0 {
+		t.Fatalf("unexpected WAN sample from default route: %+v", sample)
+	}
+
+	// 2. When /proc/net/route has no default route, fallback order must pick pppoe-wan -> wan -> eth0 -> eth1
+	noDefaultRoute := `Iface	Destination	Gateway 	Flags	RefCnt	Use	Metric	Mask		MTU	Window	IRTT
+br-lan	001FA8C0	00000000	0001	0	0	0	00FFFFFF	0	0	0
+`
+	_ = os.WriteFile(routePath, []byte(noDefaultRoute), 0600)
+	devEthOnly := `Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0
+  eth1: 999 2 0 0 0 0 0 0 888 2 0 0 0 0 0 0
+  eth0: 777 2 0 0 0 0 0 0 666 2 0 0 0 0 0 0
+`
+	_ = os.WriteFile(devPath, []byte(devEthOnly), 0600)
+
+	fbSample, err := readWANTrafficFromProc(routePath, devPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fbSample.Interface != "eth0" || fbSample.RxBytes != 777 || fbSample.TxBytes != 666 {
+		t.Fatalf("expected fallback to eth0 ahead of eth1, got %+v", fbSample)
+	}
+
+	// 3. Live GET /api/traffic HTTP endpoint test against real Linux /proc/net/dev
+	store, err := LoadDataStore(filepath.Join(tmpDir, "data.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &AppServer{store: store, xray: NewXrayManager(), activePort: 2017}
+	ts := httptest.NewServer(srv.buildRoutes())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/traffic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/traffic HTTP %d", resp.StatusCode)
+	}
+	var liveSample WANTrafficSample
+	if err := json.NewDecoder(resp.Body).Decode(&liveSample); err != nil {
+		t.Fatal(err)
+	}
+	if !liveSample.OK || liveSample.Interface == "" || liveSample.TimestampMs <= 0 {
+		t.Fatalf("unexpected live /api/traffic payload: %+v", liveSample)
+	}
+}
+

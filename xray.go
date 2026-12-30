@@ -487,7 +487,7 @@ func (m *XrayManager) startLocked(d AppData) error {
 				m.Logf("ERROR: %s", errMsg)
 				return errors.New(errMsg)
 			}
-			m.Logf("WARN: TProxy skipped (%v); SOCKS5/HTTP inbounds remain active", tpErr)
+			m.Logf("WARN: TProxy skipped (%v)", tpErr)
 		} else {
 			m.mu.Lock()
 			m.tproxyActive = true
@@ -782,33 +782,13 @@ func PingNodesBatch(ctx context.Context, nodes []Node) map[string]int {
 // by fetching http://cp.cloudflare.com/generate_204 through xray-core.
 //
 // Optimization for <64MB RAM routers:
-//   - If xray-core is already running on target.ID, it routes directly through the live local
-//     HTTP or SOCKS5 inbound (0 extra processes, <32KB RAM).
-//   - Otherwise, it serializes a single short-lived ephemeral xray-core instance on 127.0.0.1
+//   - Serializes a single short-lived ephemeral xray-core instance on 127.0.0.1
 //     with GOGC=20 and GOMEMLIMIT=20MiB, measures the HTTP 204 round-trip, and exits immediately.
 func (m *XrayManager) TestNodeRealHTTPDelay(ctx context.Context, d AppData, target Node, testURL string) (int, error) {
 	if strings.TrimSpace(testURL) == "" {
 		testURL = DefaultRealPingURL
 	}
 
-	// Fast zero-RAM path: reuse active running xray-core instance if testing the active node.
-	m.mu.Lock()
-	isLiveTarget := m.cmd != nil && m.cmd.Process != nil && !m.stopping && m.activeNodeID == target.ID
-	liveSettings := m.lastSettings
-	m.mu.Unlock()
-
-	if isLiveTarget {
-		if liveSettings.HTTPPort > 0 {
-			proxyAddr := fmt.Sprintf("127.0.0.1:%d", liveSettings.HTTPPort)
-			return measureHTTPDelayViaProxy(ctx, proxyAddr, false, testURL, 8*time.Second)
-		}
-		if liveSettings.SocksPort > 0 {
-			proxyAddr := fmt.Sprintf("127.0.0.1:%d", liveSettings.SocksPort)
-			return measureHTTPDelayViaProxy(ctx, proxyAddr, true, testURL, 8*time.Second)
-		}
-	}
-
-	// Ephemeral path for inactive nodes or while service is stopped (strictly serialized).
 	m.realPingMu.Lock()
 	defer m.realPingMu.Unlock()
 

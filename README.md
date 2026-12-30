@@ -32,8 +32,11 @@
   - **TLS Fragment** toggle (`tlshello`, length `10-20`, interval `10-20`) chained cleanly with `SO_MARK` loop protection.
   - **Real HTTP 204 Delay Test** (`http://cp.cloudflare.com/generate_204` through `xray-core`) alongside **TCP Ping**.
   - Full `ws` and `httpupgrade` support over plain HTTP (port `80`) and TLS (port `443`) with custom Clean IP / Bug Host, `Host`, and `SNI`.
-- **Universal Protocol & Subscription Parser:**
-  - `vless://` (Vision & XTLS-Reality), `vmess://`, `trojan://`, `ss://` (Legacy, SIP002, **Shadowsocks-2022**, SIP008 JSON), `wireguard://`, `socks://`, and `http(s)://`.
+- **Universal Protocol Parser & One-Tap Share URI Exporter:**
+  - Imports and exports `vless://` (Vision & XTLS-Reality), `vmess://`, `trojan://`, `ss://` (Legacy, SIP002, **Shadowsocks-2022**, SIP008 JSON), `wireguard://`, `socks://`, and `http(s)://`.
+  - Every server card includes a **Share** modal exporting the live edited fields with reliable non-HTTPS clipboard copy (`http://192.168.31.1:2017` on iOS/Android/Desktop).
+- **Zero-Overhead Live WAN Speed & Data Usage (`Home` Tab):**
+  - Reads `/proc/net/dev` and auto-detects the active WAN interface from `/proc/net/route` strictly on-demand (0% background CPU when idle or when the tab is hidden).
 
 ---
 

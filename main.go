@@ -237,6 +237,7 @@ func (s *AppServer) buildRoutes() *http.ServeMux {
 
 	mux.HandleFunc("/api/state", s.handleState)
 	mux.HandleFunc("/api/status", s.handleStatus)
+	mux.HandleFunc("/api/traffic", s.handleTraffic)
 	mux.HandleFunc("/api/start", s.handleStart)
 	mux.HandleFunc("/api/stop", s.handleStop)
 	mux.HandleFunc("/api/restart", s.handleRestart)
@@ -246,6 +247,7 @@ func (s *AppServer) buildRoutes() *http.ServeMux {
 	mux.HandleFunc("/api/subscriptions", s.handleSubscriptionsDelete)
 	mux.HandleFunc("/api/nodes/edit", s.handleNodeEditGet)
 	mux.HandleFunc("/api/nodes/save", s.handleNodeEditSave)
+	mux.HandleFunc("/api/nodes/share", s.handleNodeShare)
 	mux.HandleFunc("/api/nodes/select", s.handleNodeSelect)
 	mux.HandleFunc("/api/nodes/ping", s.handleNodesPing)
 	mux.HandleFunc("/api/nodes/realping", s.handleNodesRealPing)
@@ -491,6 +493,38 @@ func (s *AppServer) handleNodeEditGet(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok":   true,
 				"spec": ExtractNodeEditSpec(n),
+			})
+			return
+		}
+	}
+	writeJSONError(w, http.StatusNotFound, "server node not found")
+}
+
+func (s *AppServer) handleNodeShare(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing node id")
+		return
+	}
+
+	snap := s.store.Snapshot()
+	for _, n := range snap.Nodes {
+		if n.ID == id {
+			uri, err := BuildShareURI(n)
+			if err != nil {
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":       true,
+				"id":       n.ID,
+				"name":     n.Name,
+				"protocol": n.Protocol,
+				"uri":      uri,
 			})
 			return
 		}
@@ -921,6 +955,153 @@ func (s *AppServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"active_port":    s.activePort,
 		"active_node_id": snap.ActiveNodeID,
 	})
+}
+
+// WANTrafficSample holds an on-demand byte counter snapshot read directly from /proc/net/dev.
+type WANTrafficSample struct {
+	OK          bool   `json:"ok"`
+	Interface   string `json:"interface"`
+	RxBytes     uint64 `json:"rxBytes"`
+	TxBytes     uint64 `json:"txBytes"`
+	TimestampMs int64  `json:"timestampMs"`
+}
+
+type netDevCounters struct {
+	rx uint64
+	tx uint64
+}
+
+// readWANTrafficFromProc detects the active WAN interface from the default route
+// (Destination == 00000000 in /proc/net/route, falling back to pppoe-wan, wan, eth0, eth1)
+// and returns its current receive/transmit byte counters from /proc/net/dev.
+func readWANTrafficFromProc(routePath, devPath string) (WANTrafficSample, error) {
+	devRaw, err := os.ReadFile(devPath)
+	if err != nil {
+		return WANTrafficSample{}, fmt.Errorf("read %s: %w", devPath, err)
+	}
+
+	counters := make(map[string]netDevCounters, 8)
+	var devOrder []string
+
+	for _, line := range strings.Split(string(devRaw), "\n") {
+		colonIdx := strings.IndexByte(line, ':')
+		if colonIdx <= 0 {
+			continue
+		}
+		iface := strings.TrimSpace(line[:colonIdx])
+		if iface == "" {
+			continue
+		}
+		cols := strings.Fields(line[colonIdx+1:])
+		if len(cols) < 9 {
+			continue
+		}
+		rx, rxErr := strconv.ParseUint(cols[0], 10, 64)
+		tx, txErr := strconv.ParseUint(cols[8], 10, 64)
+		if rxErr != nil || txErr != nil {
+			continue
+		}
+		counters[iface] = netDevCounters{rx: rx, tx: tx}
+		devOrder = append(devOrder, iface)
+	}
+
+	bestIface := ""
+	bestMetric := int(^uint(0) >> 1)
+
+	if routeRaw, rErr := os.ReadFile(routePath); rErr == nil {
+		lines := strings.Split(string(routeRaw), "\n")
+		for i := 1; i < len(lines); i++ {
+			fields := strings.Fields(lines[i])
+			if len(fields) < 4 {
+				continue
+			}
+			iface := fields[0]
+			dest := fields[1]
+			if dest != "00000000" || iface == "lo" {
+				continue
+			}
+			if flags, fErr := strconv.ParseUint(fields[3], 16, 32); fErr == nil && (flags&0x1) == 0 {
+				continue // Ignore routes without RTF_UP
+			}
+			if _, exists := counters[iface]; !exists {
+				continue
+			}
+			metric := 0
+			if len(fields) >= 7 {
+				if m, mErr := strconv.Atoi(fields[6]); mErr == nil {
+					metric = m
+				}
+			}
+			if bestIface == "" || metric < bestMetric {
+				bestIface = iface
+				bestMetric = metric
+			}
+		}
+	}
+
+	// Primary fallback sequence: pppoe-wan -> wan -> eth0 -> eth1
+	if bestIface == "" {
+		for _, candidate := range []string{"pppoe-wan", "wan", "eth0", "eth1", "eth0.2", "wwan0", "usb0"} {
+			if _, ok := counters[candidate]; ok {
+				bestIface = candidate
+				break
+			}
+		}
+	}
+
+	// Secondary fallback for custom interface naming (e.g. enp1s0 / ens3): pick non-lo, non-LAN interface.
+	if bestIface == "" {
+		var highestTotal uint64
+		for _, iface := range devOrder {
+			if iface == "lo" || iface == "br-lan" || strings.HasPrefix(iface, "lan") || strings.HasPrefix(iface, "wlan") || strings.HasPrefix(iface, "phy") {
+				continue
+			}
+			c := counters[iface]
+			tot := c.rx + c.tx
+			if bestIface == "" || tot > highestTotal {
+				bestIface = iface
+				highestTotal = tot
+			}
+		}
+	}
+	if bestIface == "" {
+		for _, iface := range devOrder {
+			if iface != "lo" {
+				bestIface = iface
+				break
+			}
+		}
+	}
+	if bestIface == "" {
+		bestIface = "wan"
+	}
+
+	c := counters[bestIface]
+	return WANTrafficSample{
+		OK:          true,
+		Interface:   bestIface,
+		RxBytes:     c.rx,
+		TxBytes:     c.tx,
+		TimestampMs: time.Now().UnixMilli(),
+	}, nil
+}
+
+// ReadWANTraffic reads live WAN byte counters on-demand from Linux procfs.
+func ReadWANTraffic() (WANTrafficSample, error) {
+	return readWANTrafficFromProc("/proc/net/route", "/proc/net/dev")
+}
+
+func (s *AppServer) handleTraffic(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	sample, err := ReadWANTraffic()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, sample)
 }
 
 func (s *AppServer) handleStart(w http.ResponseWriter, r *http.Request) {

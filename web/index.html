@@ -188,6 +188,11 @@
       gap: 8px;
       margin-top: 14px;
     }
+    .traffic-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
     .metric-box {
       background: var(--bg-input);
       border: 1px solid var(--border);
@@ -208,6 +213,18 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+    .traffic-speed.down { color: #4ade80; }
+    .traffic-speed.up { color: #38bdf8; }
+    textarea.share-uri-box {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      min-height: 108px;
+      word-break: break-all;
+      background: #080d12;
+      color: #e2e8f0;
+      cursor: text;
     }
 
     /* Buttons */
@@ -300,6 +317,7 @@
     @media (max-width: 520px) {
       .field-grid { grid-template-columns: 1fr; }
       .metrics-grid { grid-template-columns: 1fr 1fr; }
+      .traffic-grid { grid-template-columns: 1fr 1fr; }
     }
     label.lbl {
       display: block;
@@ -831,8 +849,34 @@
             <span class="metric-val" id="metricFragment">Off</span>
           </div>
           <div class="metric-box">
-            <span class="metric-label">Ports (TP / SOCKS / HTTP)</span>
-            <span class="metric-val" id="metricPorts">12345 / 10808 / 10809</span>
+            <span class="metric-label">TProxy Port</span>
+            <span class="metric-val" id="metricPorts">12345</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live Traffic Card (On-Demand /proc/net/dev WAN Speed & Data Usage) -->
+      <div class="card" id="liveTrafficCard">
+        <div class="card-header" style="margin-bottom: 10px;">
+          <h2 class="card-title">Live Traffic</h2>
+          <span class="badge" id="trafficIfaceBadge">WAN: --</span>
+        </div>
+        <div class="traffic-grid">
+          <div class="metric-box">
+            <span class="metric-label">Download ↓</span>
+            <span class="metric-val traffic-speed down" id="trafficRxSpeed">0 B/s</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">Upload ↑</span>
+            <span class="metric-val traffic-speed up" id="trafficTxSpeed">0 B/s</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">Total ↓</span>
+            <span class="metric-val" id="trafficRxTotal">0.00 MB</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">Total ↑</span>
+            <span class="metric-val" id="trafficTxTotal">0.00 MB</span>
           </div>
         </div>
       </div>
@@ -966,7 +1010,7 @@
       <!-- Transparent Proxy & Core Service -->
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">Transparent Proxy &amp; Ports</h2>
+          <h2 class="card-title">Transparent Proxy &amp; TProxy Port</h2>
         </div>
 
         <div class="switch-row">
@@ -991,17 +1035,6 @@
           </label>
         </div>
 
-        <div class="switch-row">
-          <div class="switch-info">
-            <strong>Allow LAN SOCKS5 / HTTP Access</strong>
-            <span>Bind SOCKS5 &amp; HTTP proxy ports on 0.0.0.0 for LAN clients</span>
-          </div>
-          <label class="switch">
-            <input type="checkbox" id="setLANAccess">
-            <span class="slider"></span>
-          </label>
-        </div>
-
         <div class="field-grid" style="margin-top: 12px;">
           <div class="field">
             <label class="lbl" for="setTProxyPort">TProxy Port</label>
@@ -1010,14 +1043,6 @@
           <div class="field">
             <label class="lbl" for="setFWMark">Outbound FWMark</label>
             <input type="number" id="setFWMark" min="1" max="65535">
-          </div>
-          <div class="field">
-            <label class="lbl" for="setSocksPort">SOCKS5 Port</label>
-            <input type="number" id="setSocksPort" min="1" max="65535">
-          </div>
-          <div class="field">
-            <label class="lbl" for="setHTTPPort">HTTP Proxy Port</label>
-            <input type="number" id="setHTTPPort" min="0" max="65535">
           </div>
         </div>
 
@@ -1319,6 +1344,28 @@
     </div>
   </div>
 
+  <!-- ==================== SHARE SERVER LINK MODAL ==================== -->
+  <div class="modal-backdrop" id="shareModal" onclick="if(event.target===this)closeShareModal()">
+    <div class="modal-sheet">
+      <div class="modal-topbar">
+        <button class="btn btn-sm" onclick="closeShareModal()">Close</button>
+        <h2 id="shareModalTitle">Share Server</h2>
+        <button class="btn btn-sm btn-primary" id="btnTopCopyShare" onclick="copyShareURI()">Copy Link</button>
+      </div>
+      <div class="modal-body">
+        <div style="margin-bottom: 10px; font-size: 12.5px; color: var(--text-muted);" id="shareNodeMeta">
+          Export standard shareable proxy URI
+        </div>
+        <div class="field">
+          <textarea id="shareURIInput" class="share-uri-box" rows="5" readonly onclick="this.focus();this.select();" aria-label="Shareable URI"></textarea>
+        </div>
+        <button class="btn btn-primary" id="btnCopyShareLink" style="width: 100%; padding: 11px; margin-top: 4px;" onclick="copyShareURI()">
+          Copy Link
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- ==================== LOGS & CONFIG VIEWER MODAL ==================== -->
   <div class="modal-backdrop" id="viewerModal">
     <div class="modal-sheet">
@@ -1334,7 +1381,7 @@
   </div>
 
   <script>
-    // Global in-memory UI state (Strictly On-Demand HTTP Fetch — Zero idle timers or WebSockets)
+    // Global in-memory UI state (Strictly On-Demand HTTP Fetch — Zero idle background polling or WebSockets)
     var appState = {
       status: { running: false },
       active_port: 2017,
@@ -1343,11 +1390,17 @@
       subscriptions: [],
       nodes: []
     };
+    var activeTab = 'home';
     var currentFilter = 'all';
     var editSecurityMode = 'tls';
     var toastTimer = null;
     var powerBusy = false;
     var powerBusyLabel = '';
+
+    // Visibility-gated 2-second Live Traffic state (active ONLY on Home tab while visible)
+    var trafficTimer = null;
+    var trafficInFlight = false;
+    var lastTrafficSample = null;
 
     function showToast(msg, isErr) {
       var el = document.getElementById('toast');
@@ -1365,6 +1418,57 @@
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
+    }
+
+    // Reliable Clipboard Helper: works on both HTTPS (navigator.clipboard) and plain HTTP
+    // router addresses like http://192.168.31.1:2017 across iOS Safari, Android Chrome, and Desktop.
+    async function copyTextWithFallback(text, fallbackInputEl) {
+      var val = String(text == null ? '' : text);
+      if (!val) return false;
+
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext) {
+        try {
+          await navigator.clipboard.writeText(val);
+          return true;
+        } catch (_) {}
+      }
+
+      var ta = document.createElement('textarea');
+      ta.value = val;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '0';
+      ta.style.left = '-9999px';
+      ta.style.opacity = '0';
+
+      var shareModal = document.getElementById('shareModal');
+      var container = (shareModal && shareModal.classList.contains('open')) ? shareModal : document.body;
+      container.appendChild(ta);
+
+      var copied = false;
+      try {
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, ta.value.length);
+        copied = document.execCommand('copy');
+      } catch (_) {
+        copied = false;
+      }
+      container.removeChild(ta);
+
+      if (!copied && fallbackInputEl) {
+        try {
+          fallbackInputEl.focus();
+          fallbackInputEl.select();
+          if (fallbackInputEl.setSelectionRange) {
+            fallbackInputEl.setSelectionRange(0, fallbackInputEl.value.length);
+          }
+          copied = document.execCommand('copy');
+        } catch (_) {
+          copied = false;
+        }
+      }
+      return copied;
     }
 
     async function apiJSON(path, opts, timeoutMs) {
@@ -1409,6 +1513,7 @@
     }
 
     function switchTab(tab) {
+      activeTab = tab;
       var tabs = ['home', 'configs', 'settings'];
       for (var i = 0; i < tabs.length; i++) {
         var t = tabs[i];
@@ -1416,6 +1521,125 @@
         var btnId = 'navBtn' + t.charAt(0).toUpperCase() + t.slice(1);
         document.getElementById(btnId).classList.toggle('active', t === tab);
       }
+      if (tab === 'home') {
+        startTrafficPolling();
+      } else {
+        stopTrafficPolling();
+      }
+    }
+
+    // ==================== LIVE WAN TRAFFIC WIDGET (HOME TAB ONLY) ====================
+
+    function isHomeTrafficActive() {
+      return activeTab === 'home' && document.visibilityState === 'visible';
+    }
+
+    function formatSpeedBytes(bytesPerSec) {
+      var v = Number(bytesPerSec) || 0;
+      if (v < 0) v = 0;
+      if (v < 1024) {
+        return Math.round(v) + ' B/s';
+      }
+      if (v < 1048576) {
+        return (v / 1024).toFixed(1) + ' KB/s';
+      }
+      return (v / 1048576).toFixed(2) + ' MB/s';
+    }
+
+    function formatTotalBytes(totalBytes) {
+      var b = Number(totalBytes) || 0;
+      if (b < 0) b = 0;
+      var mb = b / 1048576;
+      if (mb < 1024) {
+        return mb.toFixed(2) + ' MB';
+      }
+      return (mb / 1024).toFixed(2) + ' GB';
+    }
+
+    function updateTrafficWidget(sample) {
+      if (!sample || typeof sample.rxBytes === 'undefined') return;
+      var iface = sample.interface || 'wan';
+      var rx = Number(sample.rxBytes) || 0;
+      var tx = Number(sample.txBytes) || 0;
+      var ts = Number(sample.timestampMs) || Date.now();
+
+      document.getElementById('trafficIfaceBadge').textContent = 'WAN: ' + iface;
+      document.getElementById('trafficRxTotal').textContent = formatTotalBytes(rx);
+      document.getElementById('trafficTxTotal').textContent = formatTotalBytes(tx);
+
+      if (
+        lastTrafficSample &&
+        lastTrafficSample.interface === iface &&
+        ts > lastTrafficSample.timestampMs &&
+        rx >= lastTrafficSample.rxBytes &&
+        tx >= lastTrafficSample.txBytes
+      ) {
+        var dtSec = (ts - lastTrafficSample.timestampMs) / 1000;
+        if (dtSec > 0 && dtSec <= 12) {
+          var rxSpeed = (rx - lastTrafficSample.rxBytes) / dtSec;
+          var txSpeed = (tx - lastTrafficSample.txBytes) / dtSec;
+          document.getElementById('trafficRxSpeed').textContent = formatSpeedBytes(rxSpeed);
+          document.getElementById('trafficTxSpeed').textContent = formatSpeedBytes(txSpeed);
+        }
+      }
+
+      lastTrafficSample = {
+        interface: iface,
+        rxBytes: rx,
+        txBytes: tx,
+        timestampMs: ts
+      };
+    }
+
+    function stopTrafficPolling() {
+      if (trafficTimer) {
+        clearTimeout(trafficTimer);
+        trafficTimer = null;
+      }
+      lastTrafficSample = null;
+    }
+
+    function scheduleNextTrafficPoll() {
+      if (trafficTimer) {
+        clearTimeout(trafficTimer);
+        trafficTimer = null;
+      }
+      if (!isHomeTrafficActive()) return;
+      trafficTimer = setTimeout(pollTrafficOnce, 2000);
+    }
+
+    async function pollTrafficOnce() {
+      if (!isHomeTrafficActive()) {
+        stopTrafficPolling();
+        return;
+      }
+      if (trafficInFlight) {
+        scheduleNextTrafficPoll();
+        return;
+      }
+      trafficInFlight = true;
+      try {
+        var sample = await apiJSON('/api/traffic?_t=' + Date.now(), {
+          method: 'GET',
+          cache: 'no-store'
+        }, 4000);
+        updateTrafficWidget(sample);
+      } catch (_) {
+      } finally {
+        trafficInFlight = false;
+        if (isHomeTrafficActive()) {
+          scheduleNextTrafficPoll();
+        }
+      }
+    }
+
+    function startTrafficPolling() {
+      if (!isHomeTrafficActive()) return;
+      if (trafficTimer) {
+        clearTimeout(trafficTimer);
+        trafficTimer = null;
+      }
+      pollTrafficOnce();
     }
 
     async function fetchStatus(notify) {
@@ -1528,16 +1752,15 @@
       stateTitle.className = 'hero-state' + ((!powerBusy && running) ? ' running' : '');
 
       var metaText = running
-        ? ('PID ' + st.pid + (st.tproxy_active ? ' · LAN TProxy Active' : ' · Local Proxy Mode'))
+        ? ('PID ' + st.pid + (st.tproxy_active ? ' · LAN TProxy Active' : ' · TProxy Inactive'))
         : (st.last_error ? ('Last error: ' + st.last_error) : 'Ready — tap START to enable tunnel');
       document.getElementById('homeStateMeta').textContent = metaText;
 
-      document.getElementById('metricMode').textContent = s.enable_tproxy ? 'nftables TProxy' : 'SOCKS5 / HTTP';
+      document.getElementById('metricMode').textContent = s.enable_tproxy ? 'nftables TProxy' : 'TProxy Disabled';
       document.getElementById('metricFragment').textContent = s.enable_fragment
         ? ('ON (' + (s.fragment_length || '10-20') + 'B)')
         : 'Off';
-      document.getElementById('metricPorts').textContent =
-        (s.tproxy_port || 12345) + ' / ' + (s.socks_port || 10808) + ' / ' + (s.http_port || 0);
+      document.getElementById('metricPorts').textContent = String(s.tproxy_port || 12345);
 
       // Home Active Server Box
       var active = findActiveNode();
@@ -1565,6 +1788,7 @@
               '<div class="btn-row">' +
                 '<button class="btn btn-sm" onclick="pingSingleNode(\'' + escapeHTML(active.id) + '\', this)">TCP Ping</button>' +
                 '<button class="btn btn-sm btn-primary" onclick="realPingNode(\'' + escapeHTML(active.id) + '\', this)">Real Delay (204)</button>' +
+                '<button class="btn btn-sm" onclick="openShareModal(\'' + escapeHTML(active.id) + '\')">Share</button>' +
                 '<button class="btn btn-sm" onclick="openEditModal(\'' + escapeHTML(active.id) + '\')">Edit</button>' +
               '</div>' +
             '</div>' +
@@ -1671,6 +1895,7 @@
               '<div class="btn-row">' +
                 '<button class="btn btn-sm" onclick="pingSingleNode(\'' + escapeHTML(nd.id) + '\', this)">TCP</button>' +
                 '<button class="btn btn-sm" onclick="realPingNode(\'' + escapeHTML(nd.id) + '\', this)">HTTP 204</button>' +
+                '<button class="btn btn-sm" onclick="openShareModal(\'' + escapeHTML(nd.id) + '\')">Share</button>' +
                 '<button class="btn btn-sm" onclick="openEditModal(\'' + escapeHTML(nd.id) + '\')">Edit</button>' +
                 '<button class="btn btn-sm btn-danger" onclick="deleteNode(\'' + escapeHTML(nd.id) + '\')">Del</button>' +
               '</div>' +
@@ -1683,6 +1908,51 @@
     function setGroupFilter(f) {
       currentFilter = f;
       renderConfigsTab();
+    }
+
+    // ==================== SHARE SERVER LINK MODAL ====================
+
+    async function openShareModal(nodeId) {
+      if (!nodeId) return;
+      var modal = document.getElementById('shareModal');
+      var box = document.getElementById('shareURIInput');
+      var meta = document.getElementById('shareNodeMeta');
+      box.value = 'Generating link...';
+      meta.textContent = 'Exporting shareable URI...';
+      modal.classList.add('open');
+
+      try {
+        var res = await apiJSON('/api/nodes/share?id=' + encodeURIComponent(nodeId) + '&_t=' + Date.now(), {
+          method: 'GET',
+          cache: 'no-store'
+        }, 8000);
+        box.value = res.uri || '';
+        meta.textContent = (res.protocol ? String(res.protocol).toUpperCase() + ' · ' : '') + (res.name || 'Server Link');
+      } catch (err) {
+        closeShareModal();
+        showToast('Cannot generate share link: ' + err.message, true);
+      }
+    }
+
+    function closeShareModal() {
+      document.getElementById('shareModal').classList.remove('open');
+    }
+
+    async function copyShareURI() {
+      var box = document.getElementById('shareURIInput');
+      var uri = (box && box.value) ? box.value.trim() : '';
+      if (!uri || uri === 'Generating link...') return;
+
+      var ok = await copyTextWithFallback(uri, box);
+      if (ok) {
+        showToast('Copied!');
+      } else {
+        if (box) {
+          box.focus();
+          box.select();
+        }
+        showToast('Link selected — tap Copy', true);
+      }
     }
 
     // ==================== POWER & ACTIONS ====================
@@ -2123,11 +2393,8 @@
 
       document.getElementById('setEnableTProxy').checked = !!s.enable_tproxy;
       document.getElementById('setAutoStart').checked = !!s.auto_start;
-      document.getElementById('setLANAccess').checked = !!s.lan_access;
       document.getElementById('setTProxyPort').value = s.tproxy_port || 12345;
       document.getElementById('setFWMark').value = s.fwmark || 255;
-      document.getElementById('setSocksPort').value = s.socks_port || 10808;
-      document.getElementById('setHTTPPort').value = (s.http_port != null) ? s.http_port : 10809;
       document.getElementById('setListenAddr').value = s.listen_addr || '0.0.0.0:2017';
       document.getElementById('setLogLevel').value = s.log_level || 'warning';
       document.getElementById('setXrayBin').value = s.xray_bin || '/usr/bin/xray';
@@ -2170,9 +2437,6 @@
         tproxy_script: cur.tproxy_script || '/etc/eshopvpn/tproxy.sh',
         enable_tproxy: document.getElementById('setEnableTProxy').checked,
         tproxy_port: parseInt(document.getElementById('setTProxyPort').value, 10) || 12345,
-        socks_port: parseInt(document.getElementById('setSocksPort').value, 10) || 10808,
-        http_port: parseInt(document.getElementById('setHTTPPort').value, 10) || 0,
-        lan_access: document.getElementById('setLANAccess').checked,
         fwmark: parseInt(document.getElementById('setFWMark').value, 10) || 255,
         log_level: document.getElementById('setLogLevel').value,
         auto_start: document.getElementById('setAutoStart').checked,
@@ -2257,12 +2521,13 @@
       }
     }
 
-    function copyViewerText() {
+    async function copyViewerText() {
       var txt = document.getElementById('viewerContent').textContent;
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(txt).then(function() {
-          showToast('Copied config.json');
-        });
+      var ok = await copyTextWithFallback(txt, null);
+      if (ok) {
+        showToast('Copied config.json');
+      } else {
+        showToast('Select text manually to copy', true);
       }
     }
 
@@ -2270,15 +2535,23 @@
       document.getElementById('viewerModal').classList.remove('open');
     }
 
-    // Refresh state on-demand when browser tab becomes visible (zero idle background polling)
+    // Pause Live Traffic polling whenever page is hidden; resume only when visible on Home tab
     document.addEventListener('visibilitychange', function() {
-      if (!document.hidden && !powerBusy) {
-        fetchStatus(false);
+      if (document.visibilityState === 'visible') {
+        if (!powerBusy) {
+          fetchStatus(false);
+        }
+        if (activeTab === 'home') {
+          startTrafficPolling();
+        }
+      } else {
+        stopTrafficPolling();
       }
     });
 
-    // Initial on-demand fetch (no background setInterval polling)
+    // Initial startup: fetch status once and start visibility-aware Home traffic polling
     fetchStatus(false);
+    startTrafficPolling();
   </script>
 </body>
 </html>
