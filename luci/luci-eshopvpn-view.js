@@ -106,6 +106,13 @@ function renderStatusBanner(st, configuredPort) {
 	]);
 }
 
+function formatActivePortStatus(st) {
+	if (st && st.running && st.activePort) {
+		return st.activePort + ' (' + _('Running') + ')';
+	}
+	return _('Not running');
+}
+
 function updateStatusDOM(st) {
 	var cfgPort = uci.get('eshopvpn', 'config', 'port') || '2017';
 	var hostEl = document.getElementById('eshopvpn_status_host');
@@ -114,9 +121,7 @@ function updateStatusDOM(st) {
 	}
 	var noteEl = document.getElementById('eshopvpn_active_port_note');
 	if (noteEl) {
-		noteEl.textContent = (st.running && st.activePort)
-			? (st.activePort + ' (' + _('Running') + ')')
-			: (st.activePort ? (st.activePort + ' (' + _('Running') + ')') : _('Not running'));
+		noteEl.textContent = formatActivePortStatus(st);
 	}
 }
 
@@ -153,9 +158,7 @@ return view.extend({
 		o.default = '1';
 		o.rmempty = false;
 
-		var activePortText = initialStatus.activePort
-			? (initialStatus.activePort + ' (' + _('Running') + ')')
-			: _('Not running');
+		var activePortText = formatActivePortStatus(initialStatus);
 
 		o = s.option(form.Value, 'port', _('Listening Port'),
 			_('Default: 2017. Automatically falls back to the next free port if busy and writes the active port to /tmp/eshopvpn.port.'));
@@ -183,13 +186,21 @@ return view.extend({
 
 	handleSaveApply: function(ev, mode) {
 		return this.handleSave(ev).then(function() {
-			return Promise.resolve(ui.changes.apply(mode == '0'));
-		}).then(function() {
-			return L.resolveDefault(fs.exec('/etc/init.d/eshopvpn', ['reload']), null);
-		}).then(function() {
-			return getServiceStatus();
-		}).then(function(st) {
-			updateStatusDOM(st);
-		}).catch(function() {});
+			var pending = uci.changes();
+			var hasPendingChanges = !!(pending && pending.eshopvpn && Object.keys(pending.eshopvpn).length > 0);
+
+			return Promise.resolve(ui.changes.apply(mode == '0')).then(function() {
+				// ucitrack + procd_add_reload_trigger already reload /etc/init.d/eshopvpn when UCI changed;
+				// only invoke reload explicitly when no UCI diff was pending.
+				if (!hasPendingChanges) {
+					return L.resolveDefault(fs.exec('/etc/init.d/eshopvpn', ['reload']), null);
+				}
+				return null;
+			}).then(function() {
+				return getServiceStatus();
+			}).then(function(st) {
+				updateStatusDOM(st);
+			});
+		});
 	}
 });

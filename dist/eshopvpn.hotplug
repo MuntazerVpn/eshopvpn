@@ -1,0 +1,19 @@
+#!/bin/sh
+# ==============================================================================
+# eshopvpn OpenWrt Interface Hotplug Hook (/etc/hotplug.d/iface/99-eshopvpn)
+# Refreshes nftables TProxy local IP sets (@local_addr_v4 / @local_addr_v6)
+# automatically whenever WAN/LAN IPs change (PPPoE / DHCP / DHCPv6 renewal).
+# ==============================================================================
+
+[ "${ACTION:-}" = "ifup" ] || [ "${ACTION:-}" = "ifupdate" ] || exit 0
+[ "${INTERFACE:-}" = "loopback" ] && exit 0
+
+TPROXY_SCRIPT="/etc/eshopvpn/tproxy.sh"
+[ -x "$TPROXY_SCRIPT" ] || exit 0
+
+# Only refresh if eshopvpn TProxy table is currently active
+if command -v nft >/dev/null 2>&1 && nft list table inet eshopvpn >/dev/null 2>&1; then
+	"$TPROXY_SCRIPT" restart >/dev/null 2>&1 || true
+fi
+
+exit 0

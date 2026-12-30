@@ -57,16 +57,17 @@ if [ "${UPX:-0}" = "1" ] && command -v upx >/dev/null 2>&1; then
 	upx --best --lzma "${OUT_DIR}"/eshopvpn-linux-*
 fi
 
-# Bundle deployment scripts, UCI config, and LuCI integration files for universal install.sh
+# Bundle deployment scripts, hotplug hook, UCI config, and LuCI integration files for universal install.sh
 cp scripts/tproxy.sh "${OUT_DIR}/tproxy.sh"
 cp scripts/eshopvpn.init "${OUT_DIR}/eshopvpn.init"
+cp scripts/eshopvpn.hotplug "${OUT_DIR}/eshopvpn.hotplug"
 cp luci/eshopvpn.uci "${OUT_DIR}/eshopvpn.uci"
 cp luci/luci-app-eshopvpn.menu.json "${OUT_DIR}/luci-app-eshopvpn.menu.json"
 cp luci/luci-app-eshopvpn.acl.json "${OUT_DIR}/luci-app-eshopvpn.acl.json"
 cp luci/luci-eshopvpn-view.js "${OUT_DIR}/luci-eshopvpn-view.js"
 [ -f install.sh ] && cp install.sh "${OUT_DIR}/install.sh"
 
-chmod +x "${OUT_DIR}/tproxy.sh" "${OUT_DIR}/eshopvpn.init"
+chmod +x "${OUT_DIR}/tproxy.sh" "${OUT_DIR}/eshopvpn.init" "${OUT_DIR}/eshopvpn.hotplug"
 [ -f "${OUT_DIR}/install.sh" ] && chmod +x "${OUT_DIR}/install.sh"
 
 (
@@ -76,6 +77,7 @@ chmod +x "${OUT_DIR}/tproxy.sh" "${OUT_DIR}/eshopvpn.init"
 			eshopvpn-linux-* \
 			tproxy.sh \
 			eshopvpn.init \
+			eshopvpn.hotplug \
 			eshopvpn.uci \
 			luci-app-eshopvpn.menu.json \
 			luci-app-eshopvpn.acl.json \
@@ -86,6 +88,7 @@ chmod +x "${OUT_DIR}/tproxy.sh" "${OUT_DIR}/eshopvpn.init"
 		eshopvpn-linux-* \
 		tproxy.sh \
 		eshopvpn.init \
+		eshopvpn.hotplug \
 		eshopvpn.uci \
 		luci-app-eshopvpn.menu.json \
 		luci-app-eshopvpn.acl.json \

@@ -1071,6 +1071,17 @@
 
         <div class="switch-row">
           <div class="switch-info">
+            <strong>Block QUIC (UDP 443)</strong>
+            <span>Disabled by default to preserve WhatsApp VoIP call audio &amp; WireGuard/UDP-443 media</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="setBlockQUIC">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="switch-row">
+          <div class="switch-info">
             <strong>Auto-Start on Boot</strong>
             <span>Connect active server automatically when router starts</span>
           </div>
@@ -1087,7 +1098,7 @@
           </div>
           <div class="field">
             <label class="lbl" for="setFWMark">Outbound FWMark</label>
-            <input type="number" id="setFWMark" min="1" max="65535">
+            <input type="number" id="setFWMark" min="2" max="65535">
           </div>
         </div>
 
@@ -1096,7 +1107,7 @@
           <div style="margin-top: 10px;">
             <div class="field-grid">
               <div class="field">
-                <label class="lbl" for="setListenAddr">Web UI Listen Address (auto-fallbacks 2018-2099)</label>
+                <label class="lbl" for="setListenAddr">Web UI Listen Address (synced with UCI / LuCI port)</label>
                 <input type="text" id="setListenAddr" placeholder="0.0.0.0:2017">
               </div>
               <div class="field">
@@ -2555,6 +2566,7 @@
 
       document.getElementById('setEnableTProxy').checked = !!s.enable_tproxy;
       document.getElementById('setBlockIPv6').checked = (s.block_ipv6 !== false);
+      document.getElementById('setBlockQUIC').checked = !!s.block_quic;
       document.getElementById('setAutoStart').checked = !!s.auto_start;
       document.getElementById('setTProxyPort').value = s.tproxy_port || 12345;
       document.getElementById('setFWMark').value = s.fwmark || 255;
@@ -2601,6 +2613,7 @@
         enable_tproxy: document.getElementById('setEnableTProxy').checked,
         tproxy_port: parseInt(document.getElementById('setTProxyPort').value, 10) || 12345,
         block_ipv6: document.getElementById('setBlockIPv6').checked,
+        block_quic: document.getElementById('setBlockQUIC').checked,
         fwmark: parseInt(document.getElementById('setFWMark').value, 10) || 255,
         log_level: document.getElementById('setLogLevel').value,
         auto_start: document.getElementById('setAutoStart').checked,

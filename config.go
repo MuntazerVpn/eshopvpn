@@ -64,6 +64,7 @@ type AppSettings struct {
 	EnableTProxy        bool     `json:"enable_tproxy"`
 	TProxyPort          int      `json:"tproxy_port"`
 	BlockIPv6           bool     `json:"block_ipv6"`
+	BlockQUIC           bool     `json:"block_quic"`
 	FWMark              int      `json:"fwmark"` // SO_MARK stamped on Xray egress sockets (default 255 / 0xff)
 	LogLevel            string   `json:"log_level"`
 	AutoStart           bool     `json:"auto_start"`
@@ -103,6 +104,7 @@ func DefaultSettings() AppSettings {
 		EnableTProxy:        true,
 		TProxyPort:          12345,
 		BlockIPv6:           true,
+		BlockQUIC:           false,
 		FWMark:              255,
 		LogLevel:            "warning",
 		AutoStart:           true,

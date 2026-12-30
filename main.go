@@ -1481,9 +1481,11 @@ func (s *AppServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 	req.PrimaryDNS = validPrimary
 	req.SecondaryDNS = validSecondary
 
+	var prevListenAddr string
 	err := s.store.Update(true, func(d *AppData) error {
 		existingPass := d.Settings.AuthPass
 		existingListen := d.Settings.ListenAddr
+		prevListenAddr = existingListen
 		d.Settings = req.AppSettings
 		if strings.TrimSpace(d.Settings.ListenAddr) == "" {
 			d.Settings.ListenAddr = existingListen
@@ -1504,6 +1506,9 @@ func (s *AppServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	snap := s.store.Snapshot()
+	if snap.Settings.ListenAddr != prevListenAddr {
+		SyncUCIPortFromListenAddr(snap.Settings.ListenAddr)
+	}
 	s.xray.Logf("Settings saved (DNS: %s)", strings.Join(BuildXrayDNSServers(snap.Settings), ", "))
 
 	var restartErr string

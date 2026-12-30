@@ -521,8 +521,12 @@ func (m *XrayManager) startLocked(d AppData) error {
 			if !d.Settings.BlockIPv6 {
 				v6Note = "IPv6-Bypass"
 			}
-			m.Logf("Applied nftables TProxy rules (port %d, mark 0x%x, QUIC UDP/443 blocked, %s)",
-				d.Settings.TProxyPort, d.Settings.FWMark, v6Note)
+			quicNote := "QUIC UDP/443 allowed (VoIP-safe)"
+			if d.Settings.BlockQUIC {
+				quicNote = "QUIC UDP/443 blocked"
+			}
+			m.Logf("Applied nftables TProxy rules (port %d, mark 0x%x, %s, %s)",
+				d.Settings.TProxyPort, d.Settings.FWMark, quicNote, v6Note)
 		}
 	}
 
@@ -717,11 +721,16 @@ func (m *XrayManager) runTProxyScriptWithTimeout(s AppSettings, action string, t
 	if s.BlockIPv6 {
 		blockV6 = 1
 	}
+	blockQUIC := 0
+	if s.BlockQUIC {
+		blockQUIC = 1
+	}
 	cmd := exec.CommandContext(ctx, "/bin/sh", scriptPath, action)
 	cmd.Env = append(os.Environ(),
 		fmt.Sprintf("TPROXY_PORT=%d", s.TProxyPort),
 		fmt.Sprintf("XRAY_MARK=%d", s.FWMark),
 		fmt.Sprintf("BLOCK_IPV6=%d", blockV6),
+		fmt.Sprintf("BLOCK_QUIC=%d", blockQUIC),
 	)
 	out, err := cmd.CombinedOutput()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -731,6 +740,39 @@ func (m *XrayManager) runTProxyScriptWithTimeout(s AppSettings, action string, t
 		return fmt.Errorf("%v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// SyncUCIPortFromListenAddr synchronizes /etc/config/eshopvpn `option port` when listen_addr is updated
+// via the Web UI on OpenWrt, preventing `/etc/init.d/eshopvpn` from overriding `listen_addr` on restart.
+func SyncUCIPortFromListenAddr(listenAddr string) {
+	addr := strings.TrimSpace(listenAddr)
+	if addr == "" {
+		return
+	}
+	portStr := ""
+	if _, p, err := net.SplitHostPort(addr); err == nil {
+		portStr = p
+	} else if strings.HasPrefix(addr, ":") {
+		portStr = strings.TrimPrefix(addr, ":")
+	} else {
+		portStr = addr
+	}
+	portNum, err := strconv.Atoi(strings.TrimSpace(portStr))
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return
+	}
+	if _, sErr := os.Stat("/etc/config/eshopvpn"); sErr != nil {
+		return
+	}
+	uciBin, lErr := exec.LookPath("uci")
+	if lErr != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if setErr := exec.CommandContext(ctx, uciBin, "-q", "set", fmt.Sprintf("eshopvpn.config.port=%d", portNum)).Run(); setErr == nil {
+		_ = exec.CommandContext(ctx, uciBin, "-q", "commit", "eshopvpn").Run()
+	}
 }
 
 func (m *XrayManager) setLastError(msg string) {

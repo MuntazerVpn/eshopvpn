@@ -1374,7 +1374,7 @@ func TestOpenWrt25CompatibilityHardening(t *testing.T) {
 
 	firstInterceptIdx := len(preroutingBlock)
 	for _, interceptToken := range []string{
-		"udp dport 443 drop",
+		"$QUIC_RULE",
 		"socket transparent 1",
 		"tproxy ip to 127.0.0.1:",
 	} {
@@ -1389,6 +1389,7 @@ func TestOpenWrt25CompatibilityHardening(t *testing.T) {
 
 	for _, topBypassToken := range []string{
 		"meta mark $XRAY_MARK return",
+		"$IFACE_FALLBACK_RULES",
 		"ip daddr 127.0.0.0/8 return",
 		"ip6 daddr ::1/128 return",
 		"ip daddr @local_addr_v4 tcp dport { $MGMT_PORTS } return",
@@ -1397,19 +1398,33 @@ func TestOpenWrt25CompatibilityHardening(t *testing.T) {
 		"$FIB_PREROUTING_RULES",
 		"ip daddr @reserved_v4 return",
 		"ip6 daddr @reserved_v6 return",
+		"udp dport 3478 return",
 	} {
 		bIdx := strings.Index(preroutingBlock, topBypassToken)
 		if bIdx < 0 {
 			t.Fatalf("missing top-of-chain bypass %q in chain prerouting", topBypassToken)
 		}
 		if bIdx >= firstInterceptIdx {
-			t.Fatalf("bypass %q (pos %d) must appear strictly BEFORE any drop/mark/tproxy rule (pos %d)",
+			t.Fatalf("bypass %q (pos %d) must appear strictly BEFORE any QUIC/mark/tproxy rule (pos %d)",
 				topBypassToken, bIdx, firstInterceptIdx)
 		}
 	}
 
-	if !strings.Contains(tp, `MGMT_PORTS="22, 80, 443, 2017"`) {
-		t.Fatalf("scripts/tproxy.sh must explicitly define management ports 22, 80, 443, 2017")
+	for _, mustTP := range []string{
+		`MGMT_PORTS="22, 80, 443, 2017"`,
+		`BLOCK_QUIC="${BLOCK_QUIC:-0}"`,
+		`ROUTE_TABLE_HEX="$(printf '%x' "$ROUTE_TABLE"`,
+		`if ! apply_nft_ruleset "drop" "0"; then`,
+	} {
+		if !strings.Contains(tp, mustTP) {
+			t.Fatalf("scripts/tproxy.sh missing expected fix %q", mustTP)
+		}
+	}
+	if strings.Contains(tp, "0x0*64") {
+		t.Fatalf("scripts/tproxy.sh must not contain hardcoded 0x0*64 for ROUTE_TABLE")
+	}
+	if strings.Contains(preroutingBlock, "udp dport 443 drop") {
+		t.Fatalf("udp dport 443 drop must not be hardcoded in chain prerouting (must use configurable $QUIC_RULE)")
 	}
 	if strings.Contains(preroutingBlock, "meta l4proto { tcp, udp } socket transparent 1") {
 		t.Fatalf("socket transparent shortcut must apply to TCP only so write-only UDP reply sockets never swallow DNS")
@@ -1418,15 +1433,27 @@ func TestOpenWrt25CompatibilityHardening(t *testing.T) {
 		t.Fatalf("expected TCP-only socket transparent rule in chain prerouting")
 	}
 
-	// 2. Verify FWMark collision prevention (FWMark=1 must sanitize back to 255 to prevent routing loops)
+	// Verify hotplug script exists for refreshing @local_addr_v4 on WAN PPPoE/DHCP renewals
+	hpBytes, err := os.ReadFile("scripts/eshopvpn.hotplug")
+	if err != nil {
+		t.Fatalf("missing scripts/eshopvpn.hotplug: %v", err)
+	}
+	if !strings.Contains(string(hpBytes), "ifupdate") || !strings.Contains(string(hpBytes), `"$TPROXY_SCRIPT" restart`) {
+		t.Fatalf("scripts/eshopvpn.hotplug missing WAN ifup/ifupdate refresh logic")
+	}
+
+	// 2. Verify DefaultSettings().BlockQUIC is false and FWMark=1 sanitizes to 255
 	s := DefaultSettings()
+	if s.BlockQUIC {
+		t.Fatalf("expected DefaultSettings().BlockQUIC to be false so WhatsApp VoIP calls work out of the box")
+	}
 	s.FWMark = 1
 	sanitizeSettings(&s)
 	if s.FWMark != 255 {
 		t.Fatalf("expected FWMark=1 to be sanitized to 255 to avoid colliding with kernel TProxy FWMARK=1, got %d", s.FWMark)
 	}
 
-	// 3. Verify LuCI ACL & Menu schema strictness for OpenWrt 25 rpcd
+	// 3. Verify LuCI ACL, Menu, and View fixes
 	aclRaw, err := os.ReadFile("luci/luci-app-eshopvpn.acl.json")
 	if err != nil {
 		t.Fatal(err)
@@ -1462,7 +1489,34 @@ func TestOpenWrt25CompatibilityHardening(t *testing.T) {
 		}
 	}
 
-	// 4. Verify install.sh has /overlay flash space check, JSON validation, and LuCI cache clearing
+	viewRaw, err := os.ReadFile("luci/luci-eshopvpn-view.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewJS := string(viewRaw)
+	if !strings.Contains(viewJS, "st && st.running && st.activePort") {
+		t.Fatalf("luci-eshopvpn-view.js must check st.running && st.activePort before showing (Running)")
+	}
+	if !strings.Contains(viewJS, "if (!hasPendingChanges)") {
+		t.Fatalf("luci-eshopvpn-view.js must avoid duplicate reload when ucitrack already reloads pending UCI changes")
+	}
+
+	// 4. Verify eshopvpn.init checks @.settings.xray_bin BEFORE default `command -v xray` and manages K${STOP}eshopvpn
+	initRaw, err := os.ReadFile("scripts/eshopvpn.init")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initSh := string(initRaw)
+	customBinIdx := strings.Index(initSh, "@.settings.xray_bin")
+	defaultBinIdx := strings.Index(initSh, "command -v xray ")
+	if customBinIdx < 0 || defaultBinIdx < 0 || customBinIdx >= defaultBinIdx {
+		t.Fatalf("scripts/eshopvpn.init must check @.settings.xray_bin (%d) BEFORE default command -v xray (%d)", customBinIdx, defaultBinIdx)
+	}
+	if !strings.Contains(initSh, "K${STOP}eshopvpn") || !strings.Contains(initSh, "/etc/rc.d/K*eshopvpn") {
+		t.Fatalf("scripts/eshopvpn.init must manage both S and K rc.d symlinks consistently")
+	}
+
+	// 5. Verify install.sh fixes: root check before --uninstall, strict armv7 match, mandatory dep verification, integer sleep, ucitrack cleanup
 	instRaw, err := os.ReadFile("install.sh")
 	if err != nil {
 		t.Fatal(err)
@@ -1471,17 +1525,32 @@ func TestOpenWrt25CompatibilityHardening(t *testing.T) {
 	for _, token := range []string{
 		"validate_json_file",
 		"check_flash_space",
+		"verify_mandatory_deps",
+		"armv7l|armv7*)",
+		"ucitrack.@eshopvpn[0]",
+		"/etc/hotplug.d/iface/99-eshopvpn",
 		"/overlay",
 		"/tmp/luci-indexcache*",
 		"/tmp/luci-modulecache/",
 		"/etc/init.d/uhttpd",
 	} {
 		if !strings.Contains(inst, token) {
-			t.Fatalf("install.sh missing OpenWrt 25 safeguard %q", token)
+			t.Fatalf("install.sh missing safeguard %q", token)
 		}
 	}
+	if strings.Contains(inst, "armv7l|armv7*|arm)") {
+		t.Fatalf("install.sh must not match bare 'arm' (ARMv5/ARMv6) to armv7 binary")
+	}
+	if strings.Contains(inst, "sleep 0.2") {
+		t.Fatalf("install.sh must use BusyBox-compatible integer sleep instead of sleep 0.2")
+	}
+	rootCheckIdx := strings.Index(inst, `if [ "$(id -u)" != "0" ]; then`)
+	uninstallIdx := strings.Index(inst, `if [ "${1:-}" = "--uninstall" ]`)
+	if rootCheckIdx < 0 || uninstallIdx < 0 || rootCheckIdx >= uninstallIdx {
+		t.Fatalf("install.sh root check (%d) must appear BEFORE --uninstall handler (%d)", rootCheckIdx, uninstallIdx)
+	}
 
-	// 5. Verify XrayManager.CanAutoStart rejects missing binary or missing active node
+	// 6. Verify XrayManager.CanAutoStart rejects missing binary or missing active node
 	mgr := NewXrayManager()
 	emptyData := AppData{Settings: DefaultSettings()}
 	emptyData.Settings.XrayBin = "/nonexistent/xray-binary-check"
@@ -1489,6 +1558,7 @@ func TestOpenWrt25CompatibilityHardening(t *testing.T) {
 		t.Fatalf("expected CanAutoStart to fail when xray binary does not exist")
 	}
 }
+
 
 
 

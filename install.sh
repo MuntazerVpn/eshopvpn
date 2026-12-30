@@ -20,6 +20,7 @@ INIT_DEST="/etc/init.d/eshopvpn"
 UCI_DEST="/etc/config/eshopvpn"
 CONF_DIR="/etc/eshopvpn"
 TPROXY_DEST="${CONF_DIR}/tproxy.sh"
+HOTPLUG_DEST="/etc/hotplug.d/iface/99-eshopvpn"
 PORT_FILE="/tmp/eshopvpn.port"
 
 LUCI_MENU_DEST="/usr/share/luci/menu.d/luci-app-eshopvpn.json"
@@ -62,7 +63,7 @@ detect_arch() {
 			echo "arm64"
 			return 0
 			;;
-		armv7l|armv7*|arm)
+		armv7l|armv7*)
 			echo "armv7"
 			return 0
 			;;
@@ -207,6 +208,42 @@ check_flash_space() {
 	echo "[eshopvpn] Flash space check OK on ${flash_mnt}: ${free_kb} KiB free (required >= ${required_kb} KiB)"
 }
 
+is_eshopvpn_running() {
+	if command -v pidof >/dev/null 2>&1 && pidof eshopvpn >/dev/null 2>&1; then
+		return 0
+	fi
+	for pid_dir in /proc/[0-9]*; do
+		[ -r "${pid_dir}/cmdline" ] || continue
+		pid="${pid_dir#/proc/}"
+		[ "$pid" = "$$" ] && continue
+		cmdline="$(tr '\000' ' ' < "${pid_dir}/cmdline" 2>/dev/null || true)"
+		case "$cmdline" in
+			*"$BIN_DEST"*|eshopvpn\ *)
+				return 0
+				;;
+		esac
+	done
+	return 1
+}
+
+verify_mandatory_deps() {
+	missing_bins=""
+	for req_bin in xray nft ip; do
+		if ! command -v "$req_bin" >/dev/null 2>&1; then
+			missing_bins="${missing_bins} ${req_bin}"
+		fi
+	done
+	if [ -n "$missing_bins" ]; then
+		echo "[eshopvpn] ERROR: Required dependency binaries are missing:${missing_bins}" >&2
+		echo "           Please verify router internet access and install: ${REQ_PKGS}" >&2
+		exit 1
+	fi
+	if ! ip -4 rule show >/dev/null 2>&1; then
+		echo "[eshopvpn] ERROR: 'ip -4 rule show' is not supported by installed 'ip' utility (please install 'ip-full')." >&2
+		exit 1
+	fi
+}
+
 refresh_luci_cache() {
 	# Validate installed JSON files before restarting rpcd/uhttpd so malformed JSON never crashes LuCI
 	if [ -f "$LUCI_MENU_DEST" ] && ! validate_json_file "$LUCI_MENU_DEST"; then
@@ -240,25 +277,32 @@ uninstall_eshopvpn() {
 	if [ -x "$TPROXY_DEST" ]; then
 		"$TPROXY_DEST" stop >/dev/null 2>&1 || true
 	fi
-	rm -f "$INIT_DEST" "$BIN_DEST" "$TPROXY_DEST" "$PORT_FILE" "$UCI_DEST"
+	rm -f /etc/rc.d/S*eshopvpn /etc/rc.d/K*eshopvpn 2>/dev/null || true
+	rm -f "$INIT_DEST" "$BIN_DEST" "$TPROXY_DEST" "$HOTPLUG_DEST" "$PORT_FILE" "$UCI_DEST"
 	rm -f "$LUCI_MENU_DEST" "$LUCI_ACL_DEST" "$LUCI_VIEW_DEST"
 	rmdir "$LUCI_VIEW_DIR" 2>/dev/null || true
 	rm -rf /tmp/eshopvpn
+
+	if [ -f /etc/config/ucitrack ] && command -v uci >/dev/null 2>&1; then
+		while uci -q delete ucitrack.@eshopvpn[0] >/dev/null 2>&1; do :; done
+		uci -q commit ucitrack >/dev/null 2>&1 || true
+	fi
+
 	refresh_luci_cache
-	echo "[eshopvpn] Removed binary, service scripts, and LuCI menu. (Nodes preserved in ${CONF_DIR}/data.json)"
+	echo "[eshopvpn] Removed binary, service scripts, hotplug hook, ucitrack entry, and LuCI menu. (Nodes preserved in ${CONF_DIR}/data.json)"
 	exit 0
 }
+
+if [ "$(id -u)" != "0" ]; then
+	echo "[eshopvpn] ERROR: Please run install.sh as root on your OpenWrt router." >&2
+	exit 1
+fi
 
 if [ "${1:-}" = "--uninstall" ] || [ "${1:-}" = "uninstall" ]; then
 	uninstall_eshopvpn
 fi
 
 print_banner
-
-if [ "$(id -u)" != "0" ]; then
-	echo "[eshopvpn] ERROR: Please run install.sh as root on your OpenWrt router." >&2
-	exit 1
-fi
 
 ARCH="$(detect_arch || true)"
 case "$ARCH" in
@@ -291,9 +335,9 @@ if command -v apk >/dev/null 2>&1; then
 	echo "[eshopvpn] Detected OpenWrt 25+ 'apk' package manager — installing dependencies..."
 	apk update || echo "[eshopvpn] WARN: apk update reported warnings; continuing..."
 	if ! apk add $REQ_PKGS; then
-		echo "[eshopvpn] WARN: batch 'apk add' reported warnings (a kmod may be built-in); retrying per package..."
+		echo "[eshopvpn] WARN: batch 'apk add' failed; retrying required packages individually..."
 		for pkg in $REQ_PKGS; do
-			apk add "$pkg" >/dev/null 2>&1 || echo "[eshopvpn] WARN: optional/built-in package '$pkg' skipped"
+			apk add "$pkg" || echo "[eshopvpn] WARN: 'apk add ${pkg}' did not succeed (checking runtime availability next)..."
 		done
 	fi
 	for opt_pkg in $OPT_KMODS; do
@@ -304,9 +348,9 @@ elif command -v opkg >/dev/null 2>&1; then
 	echo "[eshopvpn] Detected OpenWrt 'opkg' package manager — installing dependencies..."
 	opkg update || echo "[eshopvpn] WARN: opkg update reported warnings; continuing..."
 	if ! opkg install $REQ_PKGS; then
-		echo "[eshopvpn] WARN: batch 'opkg install' reported warnings; retrying per package..."
+		echo "[eshopvpn] WARN: batch 'opkg install' failed; retrying required packages individually..."
 		for pkg in $REQ_PKGS; do
-			opkg install "$pkg" >/dev/null 2>&1 || echo "[eshopvpn] WARN: optional/built-in package '$pkg' skipped"
+			opkg install "$pkg" || echo "[eshopvpn] WARN: 'opkg install ${pkg}' did not succeed (checking runtime availability next)..."
 		done
 	fi
 	for opt_pkg in $OPT_KMODS; do
@@ -325,6 +369,9 @@ if command -v modprobe >/dev/null 2>&1; then
 	modprobe nft_fib_inet >/dev/null 2>&1 || true
 fi
 
+# Strictly verify mandatory runtime dependencies (`xray`, `nft`, `ip` + `ip rule`)
+verify_mandatory_deps
+
 # 2. Best-Effort High-Speed TCP BBR Congestion Control Optimization
 if [ "$PKG_MGR" = "apk" ]; then
 	apk add kmod-tcp-bbr >/dev/null 2>&1 || true
@@ -338,14 +385,23 @@ if command -v modprobe >/dev/null 2>&1 && modprobe tcp_bbr >/dev/null 2>&1; then
 	if [ ! -r /proc/sys/net/ipv4/tcp_available_congestion_control ] || \
 	   grep -qw "bbr" /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
 		touch /etc/sysctl.conf
-		if ! grep -q "^[[:space:]]*net\.core\.default_qdisc[[:space:]]*=" /etc/sysctl.conf 2>/dev/null; then
+		if grep -q "^[[:space:]]*net\.core\.default_qdisc[[:space:]]*=" /etc/sysctl.conf 2>/dev/null; then
+			sed -i 's/^[[:space:]]*net\.core\.default_qdisc[[:space:]]*=.*/net.core.default_qdisc=fq_codel/' /etc/sysctl.conf 2>/dev/null || true
+		else
 			echo "net.core.default_qdisc=fq_codel" >> /etc/sysctl.conf
 		fi
-		if ! grep -q "^[[:space:]]*net\.ipv4\.tcp_congestion_control[[:space:]]*=" /etc/sysctl.conf 2>/dev/null; then
+		if grep -q "^[[:space:]]*net\.ipv4\.tcp_congestion_control[[:space:]]*=" /etc/sysctl.conf 2>/dev/null; then
+			sed -i 's/^[[:space:]]*net\.ipv4\.tcp_congestion_control[[:space:]]*=.*/net.ipv4.tcp_congestion_control=bbr/' /etc/sysctl.conf 2>/dev/null || true
+		else
 			echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
 		fi
 		sysctl -p >/dev/null 2>&1 || true
-		echo "[eshopvpn] Enabled TCP BBR congestion control (fq_codel + bbr)"
+		sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1 || true
+		sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+		active_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true)"
+		if [ "$active_cc" = "bbr" ]; then
+			echo "[eshopvpn] Enabled TCP BBR congestion control (fq_codel + bbr)"
+		fi
 	fi
 fi
 
@@ -432,6 +488,7 @@ fi
 
 STAGED_TPROXY="${STAGE_DIR}/tproxy.sh"
 STAGED_INIT="${STAGE_DIR}/eshopvpn.init"
+STAGED_HOTPLUG="${STAGE_DIR}/eshopvpn.hotplug"
 STAGED_UCI="${STAGE_DIR}/eshopvpn.uci"
 STAGED_MENU="${STAGE_DIR}/luci-app-eshopvpn.menu.json"
 STAGED_ACL="${STAGE_DIR}/luci-app-eshopvpn.acl.json"
@@ -439,6 +496,7 @@ STAGED_VIEW="${STAGE_DIR}/luci-eshopvpn-view.js"
 
 fetch_asset "tproxy.sh" "$STAGED_TPROXY"
 fetch_asset "eshopvpn.init" "$STAGED_INIT"
+fetch_asset "eshopvpn.hotplug" "$STAGED_HOTPLUG"
 fetch_asset "eshopvpn.uci" "$STAGED_UCI"
 fetch_asset "luci-app-eshopvpn.menu.json" "$STAGED_MENU"
 fetch_asset "luci-app-eshopvpn.acl.json" "$STAGED_ACL"
@@ -447,6 +505,7 @@ fetch_asset "luci-eshopvpn-view.js" "$STAGED_VIEW"
 # Validate shell scripts and LuCI JSON files BEFORE touching /etc or /usr/share
 sh -n "$STAGED_TPROXY"
 sh -n "$STAGED_INIT"
+sh -n "$STAGED_HOTPLUG"
 validate_json_file "$STAGED_MENU"
 validate_json_file "$STAGED_ACL"
 
@@ -466,7 +525,7 @@ if [ -x "$TPROXY_DEST" ]; then
 	"$TPROXY_DEST" stop >/dev/null 2>&1 || true
 fi
 
-mkdir -p "$CONF_DIR" /tmp/eshopvpn /etc/config
+mkdir -p "$CONF_DIR" /tmp/eshopvpn /etc/config /etc/hotplug.d/iface
 chmod 700 "$CONF_DIR" /tmp/eshopvpn
 
 # Remove previous /usr/bin/eshopvpn first so upgrade never requires 2x binary space on /overlay
@@ -476,7 +535,7 @@ chmod 0755 "${BIN_DEST}.new"
 mv "${BIN_DEST}.new" "$BIN_DEST"
 echo "[eshopvpn] Installed binary      -> ${BIN_DEST}"
 
-# 5. Install nftables TProxy script & procd init script
+# 5. Install nftables TProxy script, procd init script, & WAN hotplug refresh hook
 cp "$STAGED_TPROXY" "$TPROXY_DEST"
 chmod 0755 "$TPROXY_DEST"
 echo "[eshopvpn] Installed TProxy      -> ${TPROXY_DEST}"
@@ -484,6 +543,10 @@ echo "[eshopvpn] Installed TProxy      -> ${TPROXY_DEST}"
 cp "$STAGED_INIT" "$INIT_DEST"
 chmod 0755 "$INIT_DEST"
 echo "[eshopvpn] Installed init script -> ${INIT_DEST}"
+
+cp "$STAGED_HOTPLUG" "$HOTPLUG_DEST"
+chmod 0755 "$HOTPLUG_DEST"
+echo "[eshopvpn] Installed hotplug     -> ${HOTPLUG_DEST}"
 
 # 6. Install UCI Configuration (/etc/config/eshopvpn) & ucitrack hook
 if [ ! -f "$UCI_DEST" ]; then
@@ -525,26 +588,44 @@ refresh_luci_cache
 echo "[eshopvpn] Installed LuCI menu   -> Services -> eshopvpn"
 
 # 8. Enable & Start Service via OpenWrt procd
-if [ -f /etc/rc.common ]; then
-	"$INIT_DEST" enable >/dev/null 2>&1 || true
-	"$INIT_DEST" restart
-fi
-
-# Wait up to 3 seconds for eshopvpn to write active port to /tmp/eshopvpn.port
 ACTIVE_PORT="2017"
 if command -v uci >/dev/null 2>&1; then
 	cfg_port="$(uci -q get eshopvpn.config.port 2>/dev/null || true)"
 	[ -n "$cfg_port" ] && ACTIVE_PORT="$cfg_port"
 fi
-i=0
-while [ "$i" -lt 15 ]; do
-	if [ -s "$PORT_FILE" ]; then
+
+if [ -f /etc/rc.common ]; then
+	rm -f "$PORT_FILE" 2>/dev/null || true
+	"$INIT_DEST" enable >/dev/null 2>&1 || true
+	"$INIT_DEST" restart
+
+	# Wait up to 5 seconds using integer sleep (BusyBox compatible) for active port file & running process
+	started_ok=0
+	i=0
+	while [ "$i" -lt 5 ]; do
+		if [ -s "$PORT_FILE" ] && is_eshopvpn_running; then
+			ACTIVE_PORT="$(tr -d ' \n\r\t' < "$PORT_FILE")"
+			started_ok=1
+			break
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	if [ "$started_ok" -ne 1 ] && [ -s "$PORT_FILE" ] && is_eshopvpn_running; then
 		ACTIVE_PORT="$(tr -d ' \n\r\t' < "$PORT_FILE")"
-		break
+		started_ok=1
 	fi
-	sleep 0.2 2>/dev/null || sleep 1
-	i=$((i + 1))
-done
+	if [ "$started_ok" -ne 1 ]; then
+		uci_enabled="1"
+		if command -v uci >/dev/null 2>&1; then
+			uci_enabled="$(uci -q get eshopvpn.config.enabled 2>/dev/null || echo 1)"
+		fi
+		if [ "$uci_enabled" != "0" ]; then
+			echo "[eshopvpn] ERROR: eshopvpn service did not start within 5s (check 'logread -e eshopvpn')." >&2
+			exit 1
+		fi
+	fi
+fi
 
 LAN_IP="192.168.1.1"
 if command -v uci >/dev/null 2>&1; then

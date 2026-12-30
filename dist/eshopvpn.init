@@ -63,26 +63,81 @@ cleanup_runtime() {
 	rm -f "$PORT_FILE" 2>/dev/null || true
 }
 
+read_data_json_field() {
+	expr="$1"
+	key_fallback="$2"
+	[ -s "$DATA_FILE" ] || return 0
+	if command -v jsonfilter >/dev/null 2>&1; then
+		jsonfilter -i "$DATA_FILE" -e "$expr" 2>/dev/null || true
+		return 0
+	fi
+	sed -n "s/.*\"${key_fallback}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$DATA_FILE" 2>/dev/null | head -n 1
+}
+
 is_xray_and_config_ready() {
+	if [ ! -s "$DATA_FILE" ]; then
+		return 1
+	fi
+
+	active_id="$(read_data_json_field '@.active_node_id' 'active_node_id')"
+	if [ -z "$active_id" ]; then
+		return 1
+	fi
+
+	# Check custom @.settings.xray_bin from data.json FIRST before falling back to default `xray` / `/usr/bin/xray`
+	xray_bin_cfg="$(read_data_json_field '@.settings.xray_bin' 'xray_bin')"
+	if [ -n "$xray_bin_cfg" ]; then
+		if ! command -v "$xray_bin_cfg" >/dev/null 2>&1 && [ ! -x "$xray_bin_cfg" ]; then
+			logger -t eshopvpn "WARN: configured xray binary '$xray_bin_cfg' not found or not executable; skipping tunnel auto-start"
+			return 1
+		fi
+		return 0
+	fi
+
 	if ! command -v xray >/dev/null 2>&1 && [ ! -x /usr/bin/xray ]; then
 		logger -t eshopvpn "WARN: xray-core binary not found; skipping tunnel auto-start to protect router networking"
 		return 1
 	fi
-	if [ ! -s "$DATA_FILE" ]; then
-		return 1
-	fi
-	if command -v jsonfilter >/dev/null 2>&1; then
-		active_id="$(jsonfilter -i "$DATA_FILE" -e '@.active_node_id' 2>/dev/null || true)"
-		if [ -z "$active_id" ]; then
-			return 1
-		fi
-		xray_bin_cfg="$(jsonfilter -i "$DATA_FILE" -e '@.settings.xray_bin' 2>/dev/null || true)"
-		if [ -n "$xray_bin_cfg" ] && ! command -v "$xray_bin_cfg" >/dev/null 2>&1 && [ ! -x "$xray_bin_cfg" ]; then
-			logger -t eshopvpn "WARN: configured xray binary '$xray_bin_cfg' not executable; skipping tunnel auto-start"
-			return 1
-		fi
-	fi
 	return 0
+}
+
+resolve_listen_address() {
+	uci_port="$1"
+	listen_host="0.0.0.0"
+	data_port=""
+
+	saved_listen="$(read_data_json_field '@.settings.listen_addr' 'listen_addr')"
+	if [ -n "$saved_listen" ]; then
+		case "$saved_listen" in
+			\[*\]:*)
+				listen_host="${saved_listen%:*}"
+				data_port="${saved_listen##*:}"
+				;;
+			*:*)
+				h_part="${saved_listen%:*}"
+				data_port="${saved_listen##*:}"
+				[ -n "$h_part" ] && listen_host="$h_part"
+				;;
+		esac
+	fi
+
+	eff_port="$uci_port"
+	if [ -z "$eff_port" ] && [ -n "$data_port" ]; then
+		eff_port="$data_port"
+	fi
+	case "$eff_port" in
+		''|*[!0-9]*) eff_port=2017 ;;
+	esac
+	if [ "$eff_port" -lt 1 ] || [ "$eff_port" -gt 65535 ]; then
+		eff_port=2017
+	fi
+
+	# Keep UCI port synced if UCI had no valid port set
+	if [ -z "$uci_port" ] && command -v uci >/dev/null 2>&1 && [ -f /etc/config/eshopvpn ]; then
+		uci -q set "eshopvpn.config.port=${eff_port}" 2>/dev/null && uci -q commit eshopvpn 2>/dev/null || true
+	fi
+
+	echo "${listen_host}:${eff_port}"
 }
 
 boot() {
@@ -93,27 +148,25 @@ boot() {
 start_service() {
 	config_load eshopvpn
 
-	local enabled port skip_autostart boot_delay
+	local enabled port listen_addr skip_autostart boot_delay
 	config_get_bool enabled config enabled 1
-	config_get port config port 2017
-
-	case "$port" in
-		''|*[!0-9]*) port=2017 ;;
-	esac
-	if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
-		port=2017
-	fi
+	config_get port config port ""
 
 	if [ "$enabled" -eq 0 ]; then
 		logger -t eshopvpn "Service disabled via UCI (/etc/config/eshopvpn: option enabled '0'); stopping eshopvpn, xray-core, and TProxy"
 		cleanup_runtime
-		rm -f /etc/rc.d/S*eshopvpn 2>/dev/null || true
+		rm -f /etc/rc.d/S*eshopvpn /etc/rc.d/K*eshopvpn 2>/dev/null || true
 		return 0
 	fi
 
-	# Keep boot symlink enabled when UCI enabled='1'
-	if [ -d /etc/rc.d ] && [ -x /etc/init.d/eshopvpn ] && [ ! -L "/etc/rc.d/S${START}eshopvpn" ]; then
-		ln -sf ../init.d/eshopvpn "/etc/rc.d/S${START}eshopvpn" 2>/dev/null || true
+	# Keep both S${START} and K${STOP} boot/shutdown symlinks consistently enabled when UCI enabled='1'
+	if [ -d /etc/rc.d ] && [ -x /etc/init.d/eshopvpn ]; then
+		if [ ! -L "/etc/rc.d/S${START}eshopvpn" ]; then
+			ln -sf ../init.d/eshopvpn "/etc/rc.d/S${START}eshopvpn" 2>/dev/null || true
+		fi
+		if [ ! -L "/etc/rc.d/K${STOP}eshopvpn" ]; then
+			ln -sf ../init.d/eshopvpn "/etc/rc.d/K${STOP}eshopvpn" 2>/dev/null || true
+		fi
 	fi
 
 	[ -x "$PROG" ] || {
@@ -131,6 +184,8 @@ start_service() {
 	chmod 700 "$DATA_DIR" "$RUNTIME_DIR"
 	[ -f "$TPROXY_SCRIPT" ] && chmod +x "$TPROXY_SCRIPT"
 
+	listen_addr="$(resolve_listen_address "$port")"
+
 	skip_autostart=0
 	if ! is_xray_and_config_ready; then
 		skip_autostart=1
@@ -146,7 +201,7 @@ start_service() {
 		-data "$DATA_FILE" \
 		-tproxy "$TPROXY_SCRIPT" \
 		-portfile "$PORT_FILE" \
-		-listen "0.0.0.0:${port}"
+		-listen "$listen_addr"
 
 	# Extreme Low-RAM Go GC limits for eshopvpn Web UI (<64MB free RAM routers)
 	# Note: eshopvpn automatically spawns xray-core with GOGC=20 and GOMEMLIMIT=30MiB.

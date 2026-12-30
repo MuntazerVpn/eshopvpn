@@ -18,6 +18,7 @@ XRAY_MARK="${XRAY_MARK:-255}"
 # Kernel routing fwmark used to steer intercepted packets into local TProxy socket via table 100
 FWMARK="${FWMARK:-1}"
 ROUTE_TABLE="${ROUTE_TABLE:-100}"
+ROUTE_TABLE_HEX="64"
 # Explicit rule priority > 0 so kernel rule `0: from all lookup local` always wins first
 ROUTE_PREF="${ROUTE_PREF:-100}"
 # Active eshopvpn Web UI port (2017 default, or runtime port from /tmp/eshopvpn.port)
@@ -27,6 +28,8 @@ PORT_FILE="${PORT_FILE:-/tmp/eshopvpn.port}"
 ENABLE_IPV6="${ENABLE_IPV6:-0}"
 # Set BLOCK_IPV6=1 (default when ENABLE_IPV6=0) to reject/block WAN IPv6 leaks & eliminate iOS/Android IPv6 fallback lag
 BLOCK_IPV6="${BLOCK_IPV6:-1}"
+# Set BLOCK_QUIC=1 to drop external UDP/443 QUIC; default 0 preserves WhatsApp VoIP UDP/443 media relay & WireGuard
+BLOCK_QUIC="${BLOCK_QUIC:-0}"
 # Default 0: cleanly bypass router-originated traffic and only intercept LAN client traffic
 PROXY_ROUTER_SELF="${PROXY_ROUTER_SELF:-0}"
 
@@ -63,6 +66,11 @@ resolve_marks_and_ports() {
 		fi
 	fi
 	FWMARK="$fw_m"
+
+	rt_num="$(normalize_uint "$ROUTE_TABLE")"
+	[ "$rt_num" -le 0 ] && rt_num=100
+	ROUTE_TABLE="$rt_num"
+	ROUTE_TABLE_HEX="$(printf '%x' "$ROUTE_TABLE" 2>/dev/null || echo 64)"
 
 	if [ -s "$PORT_FILE" ]; then
 		pf_port="$(tr -d ' \n\r\t' < "$PORT_FILE" 2>/dev/null || true)"
@@ -142,6 +150,55 @@ collect_local_v6_elements() {
 	'
 }
 
+# Detect WAN egress interfaces so incoming WAN reply traffic is never intercepted in prerouting
+# even if kmod-nft-fib is absent and the WAN IP renews via PPPoE/DHCP before hotplug fires.
+collect_wan_ifaces() {
+	{
+		ip -4 route show default 2>/dev/null
+		ip -6 route show default 2>/dev/null
+		if command -v uci >/dev/null 2>&1; then
+			for wsec in wan wan6 wwan modem; do
+				wdev="$(uci -q get "network.${wsec}.device" 2>/dev/null || uci -q get "network.${wsec}.ifname" 2>/dev/null || true)"
+				[ -n "$wdev" ] && echo "dev $wdev"
+			done
+		fi
+	} | awk '
+	{
+		for (i = 1; i <= NF; i++) {
+			if ($i == "dev" && (i + 1) <= NF) {
+				iface = $(i + 1)
+				if (iface ~ /^[a-zA-Z0-9_.:-]+$/ && iface != "lo" && iface != "br-lan" && !(iface in seen)) {
+					seen[iface] = 1
+					out = (out == "" ? "\"" iface "\"" : out ", \"" iface "\"")
+				}
+			}
+		}
+	}
+	END { print out }
+	'
+}
+
+# Detect LAN interfaces to strictly scope TProxy interception when kmod-nft-fib is absent (use_fib=0).
+collect_lan_ifaces() {
+	{
+		if command -v uci >/dev/null 2>&1; then
+			ldev="$(uci -q get network.lan.device 2>/dev/null || uci -q get network.lan.ifname 2>/dev/null || true)"
+			for d in $ldev; do
+				echo "$d"
+			done
+		fi
+		[ -d /sys/class/net/br-lan ] && echo "br-lan"
+	} | awk '
+	/^[a-zA-Z0-9_.:-]+$/ {
+		if ($1 != "lo" && !($1 in seen)) {
+			seen[$1] = 1
+			out = (out == "" ? "\"" $1 "\"" : out ", \"" $1 "\"")
+		}
+	}
+	END { print out }
+	'
+}
+
 load_kmods() {
 	if command -v kmodloader >/dev/null 2>&1; then
 		if [ ! -d /sys/module/nft_tproxy ] || [ ! -d /sys/module/nft_socket ]; then
@@ -178,7 +235,7 @@ cleanup_rules() {
 
 	# 2. Clean IPv4 policy routing rule & local delivery route (bounded loop prevents hangs)
 	i=0
-	while [ "$i" -lt 16 ] && ip -4 rule show 2>/dev/null | grep -Eq "lookup (${ROUTE_TABLE}|0x0*64)([[:space:]]|$)"; do
+	while [ "$i" -lt 16 ] && ip -4 rule show 2>/dev/null | grep -Eq "lookup (${ROUTE_TABLE}|0x0*${ROUTE_TABLE_HEX})([[:space:]]|$)"; do
 		ip -4 rule del table "$ROUTE_TABLE" 2>/dev/null || \
 		ip -4 rule del fwmark "$FWMARK" table "$ROUTE_TABLE" 2>/dev/null || break
 		i=$((i + 1))
@@ -187,7 +244,7 @@ cleanup_rules() {
 
 	# 3. Clean IPv6 policy routing rule & local delivery route if present
 	i=0
-	while [ "$i" -lt 16 ] && ip -6 rule show 2>/dev/null | grep -Eq "lookup (${ROUTE_TABLE}|0x0*64)([[:space:]]|$)"; do
+	while [ "$i" -lt 16 ] && ip -6 rule show 2>/dev/null | grep -Eq "lookup (${ROUTE_TABLE}|0x0*${ROUTE_TABLE_HEX})([[:space:]]|$)"; do
 		ip -6 rule del table "$ROUTE_TABLE" 2>/dev/null || \
 		ip -6 rule del fwmark "$FWMARK" table "$ROUTE_TABLE" 2>/dev/null || break
 		i=$((i + 1))
@@ -202,6 +259,12 @@ apply_nft_ruleset() {
 	FIB_PREROUTING_RULES=""
 	FIB_FORWARD_RULE=""
 	FIB_OUTPUT_RULE=""
+	IFACE_FALLBACK_RULES=""
+
+	if [ -n "$WAN_IFACE_ELEMENTS" ]; then
+		IFACE_FALLBACK_RULES="iifname { $WAN_IFACE_ELEMENTS } return"
+	fi
+
 	if [ "$use_fib" = "1" ]; then
 		FIB_PREROUTING_RULES="
 		fib daddr type local tcp dport { $MGMT_PORTS } return
@@ -211,6 +274,18 @@ apply_nft_ruleset() {
 		fib daddr type { local, broadcast, multicast, anycast } return"
 		FIB_FORWARD_RULE="fib daddr type { local, broadcast, multicast, anycast } return"
 		FIB_OUTPUT_RULE="fib daddr type { local, broadcast, multicast, anycast } return"
+	else
+		# When kmod-nft-fib is absent, strictly restrict interception to LAN interfaces (plus marked lo)
+		# so WAN reply packets after a PPPoE/DHCP IP change can never loop into TProxy.
+		if [ -n "$LAN_IFACE_ELEMENTS" ]; then
+			IFACE_FALLBACK_RULES="${IFACE_FALLBACK_RULES}
+		iifname != { \"lo\", $LAN_IFACE_ELEMENTS } return"
+		fi
+	fi
+
+	QUIC_RULE="# QUIC (UDP 443) allowed by default (BLOCK_QUIC=0) to preserve WhatsApp VoIP calls & UDP/443 media"
+	if [ "$BLOCK_QUIC" = "1" ]; then
+		QUIC_RULE="udp dport 443 drop"
 	fi
 
 	FORWARD_CHAIN=""
@@ -253,7 +328,7 @@ apply_nft_ruleset() {
 		$FIB_OUTPUT_RULE
 		ip daddr @reserved_v4 return
 		ip6 daddr @reserved_v6 return
-		udp dport { 53, 67, 68, 123, 546, 547 } return
+		udp dport { 53, 67, 68, 123, 546, 547, 3478 } return
 		tcp dport 53 return
 		meta nfproto ipv4 meta l4proto { tcp, udp } meta mark set $FWMARK
 		$IPV6_OUTPUT_RULE
@@ -314,8 +389,9 @@ table inet $NFT_TABLE {
 		# 1. Loop prevention: immediately bypass packets emitted by Xray (SO_MARK = $XRAY_MARK)
 		meta mark $XRAY_MARK return
 
-		# 2. Strictly bypass loopback interface & loopback subnets (127.0.0.0/8, ::1/128) at very top
+		# 2. Strictly bypass loopback interface, WAN ingress replies, & loopback subnets (127.0.0.0/8, ::1/128) at very top
 		iifname "lo" meta mark != $FWMARK return
+		$IFACE_FALLBACK_RULES
 		ip daddr 127.0.0.0/8 return
 		ip saddr 127.0.0.0/8 return
 		ip6 daddr ::1/128 return
@@ -335,13 +411,16 @@ table inet $NFT_TABLE {
 		ip daddr @reserved_v4 return
 		ip6 daddr @reserved_v6 return
 
-		# 5. Block external WAN QUIC / HTTP3 (UDP 443) so YouTube, TikTok & Instagram use stable TCP 443 without stalling
-		udp dport 443 drop
+		# 5. Direct bypass for WhatsApp / STUN / TURN VoIP signaling & media (prevents one-way audio on calls)
+		udp dport 3478 return
 
-		# 6. Fast-path established transparent TCP sockets already accepted by Xray (TCP only so write-only UDP reply sockets never swallow DNS)
+		# 6. Optional QUIC / HTTP3 (UDP 443) block (disabled by default via BLOCK_QUIC=0 for WhatsApp calls & WireGuard)
+		$QUIC_RULE
+
+		# 7. Fast-path established transparent TCP sockets already accepted by Xray (TCP only so write-only UDP reply sockets never swallow DNS)
 		meta l4proto tcp socket transparent 1 meta mark set $FWMARK accept
 
-		# 7. Zero-copy TProxy redirect for external WAN TCP & UDP (including external UDP DNS)
+		# 8. Zero-copy TProxy redirect for external WAN TCP & UDP (including external UDP DNS)
 		meta nfproto ipv4 meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:$TPROXY_PORT meta mark set $FWMARK accept
 		$IPV6_PREROUTING_RULE
 	}
@@ -378,6 +457,8 @@ start_tproxy() {
 	[ -z "$LOCAL_V4_ELEMENTS" ] && LOCAL_V4_ELEMENTS="127.0.0.1"
 	LOCAL_V6_ELEMENTS="$(collect_local_v6_elements)"
 	[ -z "$LOCAL_V6_ELEMENTS" ] && LOCAL_V6_ELEMENTS="::1"
+	WAN_IFACE_ELEMENTS="$(collect_wan_ifaces)"
+	LAN_IFACE_ELEMENTS="$(collect_lan_ifaces)"
 
 	# 1. Policy routing (priority > 0 after `lookup local`) so marked packets deliver locally to Xray dokodemo-door
 	if ! add_policy_rule_v4; then
@@ -420,7 +501,7 @@ start_tproxy() {
 
 	if [ "$loaded" -ne 1 ]; then
 		nft delete table inet "$NFT_TABLE" >/dev/null 2>&1 || true
-		if ! apply_nft_ruleset "drop" "1"; then
+		if ! apply_nft_ruleset "drop" "0"; then
 			echo "[eshopvpn-tproxy] ERROR: nftables failed to load TProxy ruleset (ensure kmod-nft-tproxy and kmod-nft-socket are installed)" >&2
 			cleanup_rules
 			exit 1
@@ -433,14 +514,15 @@ start_tproxy() {
 		exit 1
 	fi
 
-	echo "[eshopvpn-tproxy] ACTIVE (port=$TPROXY_PORT, panel_port=$PANEL_PORT, xray_mark=$XRAY_MARK, fwmark=$FWMARK, table=$ROUTE_TABLE, pref=$ROUTE_PREF, block_ipv6=$BLOCK_IPV6)"
+	echo "[eshopvpn-tproxy] ACTIVE (port=$TPROXY_PORT, panel_port=$PANEL_PORT, xray_mark=$XRAY_MARK, fwmark=$FWMARK, table=$ROUTE_TABLE, pref=$ROUTE_PREF, block_ipv6=$BLOCK_IPV6, block_quic=$BLOCK_QUIC)"
 }
 
 status_tproxy() {
+	resolve_marks_and_ports
 	if nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
 		echo "[eshopvpn-tproxy] Status: ACTIVE"
 		nft list table inet "$NFT_TABLE"
-		ip -4 rule show | grep -E "lookup (${ROUTE_TABLE}|0x0*64)([[:space:]]|$)" || true
+		ip -4 rule show | grep -E "lookup (${ROUTE_TABLE}|0x0*${ROUTE_TABLE_HEX})([[:space:]]|$)" || true
 		return 0
 	else
 		echo "[eshopvpn-tproxy] Status: STOPPED"
