@@ -28,9 +28,11 @@
   - `domainStrategy: "AsIs"`, `tcpNoDelay: true`, `tcpKeepAliveIdle: 300`, optimized `["http", "tls"]` `routeOnly: true` sniffing, and `xtls-rprx-vision` zero-copy flow.
 - **Customizable DNS & AdBlock / DoH Support:**
   - Built-in **DNS Settings** presets (`Cloudflare`, `Google`, `AdGuard AdBlock`, `Quad9`, and `Custom` IPv4 / DoH `https://.../dns-query`) routed cleanly via Xray's `"dns"` (`"queryStrategy": "UseIPv4"`) with live restart on save.
-- **CDN / Bug-Host & ISP DPI Bypass:**
+- **CDN / Bug-Host, Batch HTTP 204 & Smart Auto-Failover:**
   - **TLS Fragment** toggle (`tlshello`, length `10-20`, interval `10-20`) chained cleanly with `SO_MARK` loop protection.
-  - **Real HTTP 204 Delay Test** (`http://cp.cloudflare.com/generate_204` through `xray-core`) alongside **TCP Ping**.
+  - **Test All (HTTP 204)** batch tester, **Sort: Best**, and one-tap **Auto-Pick Fastest** server selector alongside **TCP Ping All**.
+  - **Smart Auto-Failover** watchdog that automatically switches to the fastest working backup server when the active server drops.
+  - **Block IPv6 Leak & App Lag** (`nftables` WAN IPv6 reject/block) so iPhone & Android devices lock onto fast IPv4 TProxy with zero delay.
   - Full `ws` and `httpupgrade` support over plain HTTP (port `80`) and TLS (port `443`) with custom Clean IP / Bug Host, `Host`, and `SNI`.
 - **Universal Protocol Parser & One-Tap Share URI Exporter:**
   - Imports and exports `vless://` (Vision & XTLS-Reality), `vmess://`, `trojan://`, `ss://` (Legacy, SIP002, **Shadowsocks-2022**, SIP008 JSON), `wireguard://`, `socks://`, and `http(s)://`.

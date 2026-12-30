@@ -61,22 +61,26 @@ type AppSettings struct {
 	XrayBin          string   `json:"xray_bin"`
 	XrayConfPath     string   `json:"xray_conf_path"` // Stored in /tmp (RAM tmpfs) to avoid flash wear
 	TProxyScript     string   `json:"tproxy_script"`
-	EnableTProxy     bool     `json:"enable_tproxy"`
-	TProxyPort       int      `json:"tproxy_port"`
-	FWMark           int      `json:"fwmark"` // SO_MARK stamped on Xray egress sockets (default 255 / 0xff)
-	LogLevel         string   `json:"log_level"`
-	AutoStart        bool     `json:"auto_start"`
-	AutoUpdateMins   int      `json:"auto_update_mins"` // 0 = disabled, e.g. 720 = every 12h
-	EnableFragment   bool     `json:"enable_fragment"`
-	FragmentPackets  string   `json:"fragment_packets"`  // e.g. "tlshello" or "1-3"
-	FragmentLength   string   `json:"fragment_length"`   // e.g. "10-20"
-	FragmentInterval string   `json:"fragment_interval"` // e.g. "10-20"
-	PrimaryDNS       string   `json:"primaryDns"`
-	SecondaryDNS     string   `json:"secondaryDns"`
-	DirectDomains    []string `json:"direct_domains,omitempty"`
-	ProxyDomains     []string `json:"proxy_domains,omitempty"`
-	BlockDomains     []string `json:"block_domains,omitempty"`
-	DirectIPs        []string `json:"direct_ips,omitempty"`
+	EnableTProxy        bool     `json:"enable_tproxy"`
+	TProxyPort          int      `json:"tproxy_port"`
+	BlockIPv6           bool     `json:"block_ipv6"`
+	FWMark              int      `json:"fwmark"` // SO_MARK stamped on Xray egress sockets (default 255 / 0xff)
+	LogLevel            string   `json:"log_level"`
+	AutoStart           bool     `json:"auto_start"`
+	AutoUpdateMins      int      `json:"auto_update_mins"` // 0 = disabled, e.g. 720 = every 12h
+	EnableFailover      bool     `json:"enable_failover"`
+	FailoverIntervalSec int      `json:"failover_interval_sec"` // Health check interval in seconds (default 60)
+	FailoverThreshold   int      `json:"failover_threshold"`    // Consecutive failures before switching (default 2)
+	EnableFragment      bool     `json:"enable_fragment"`
+	FragmentPackets     string   `json:"fragment_packets"`  // e.g. "tlshello" or "1-3"
+	FragmentLength      string   `json:"fragment_length"`   // e.g. "10-20"
+	FragmentInterval    string   `json:"fragment_interval"` // e.g. "10-20"
+	PrimaryDNS          string   `json:"primaryDns"`
+	SecondaryDNS        string   `json:"secondaryDns"`
+	DirectDomains       []string `json:"direct_domains,omitempty"`
+	ProxyDomains        []string `json:"proxy_domains,omitempty"`
+	BlockDomains        []string `json:"block_domains,omitempty"`
+	DirectIPs           []string `json:"direct_ips,omitempty"`
 }
 
 // AppData is the single persistent JSON document saved to /etc/eshopvpn/data.json.
@@ -90,24 +94,28 @@ type AppData struct {
 // DefaultSettings returns OpenWrt-optimized defaults branded for eshopvpn.
 func DefaultSettings() AppSettings {
 	return AppSettings{
-		ListenAddr:       "0.0.0.0:2017",
-		AuthUser:         "admin",
-		AuthPass:         "",
-		XrayBin:          "/usr/bin/xray",
-		XrayConfPath:     "/tmp/eshopvpn/xray-config.json",
-		TProxyScript:     "/etc/eshopvpn/tproxy.sh",
-		EnableTProxy:     true,
-		TProxyPort:       12345,
-		FWMark:           255,
-		LogLevel:         "warning",
-		AutoStart:        true,
-		AutoUpdateMins:   720,
-		EnableFragment:   false,
-		FragmentPackets:  "tlshello",
-		FragmentLength:   "10-20",
-		FragmentInterval: "10-20",
-		PrimaryDNS:       DefaultPrimaryDNS,
-		SecondaryDNS:     DefaultSecondaryDNS,
+		ListenAddr:          "0.0.0.0:2017",
+		AuthUser:            "admin",
+		AuthPass:            "",
+		XrayBin:             "/usr/bin/xray",
+		XrayConfPath:        "/tmp/eshopvpn/xray-config.json",
+		TProxyScript:        "/etc/eshopvpn/tproxy.sh",
+		EnableTProxy:        true,
+		TProxyPort:          12345,
+		BlockIPv6:           true,
+		FWMark:              255,
+		LogLevel:            "warning",
+		AutoStart:           true,
+		AutoUpdateMins:      720,
+		EnableFailover:      false,
+		FailoverIntervalSec: 60,
+		FailoverThreshold:   2,
+		EnableFragment:      false,
+		FragmentPackets:     "tlshello",
+		FragmentLength:      "10-20",
+		FragmentInterval:    "10-20",
+		PrimaryDNS:          DefaultPrimaryDNS,
+		SecondaryDNS:        DefaultSecondaryDNS,
 	}
 }
 
@@ -320,6 +328,18 @@ func sanitizeSettings(s *AppSettings) {
 	}
 	if s.AutoUpdateMins < 0 {
 		s.AutoUpdateMins = 0
+	}
+	if s.FailoverIntervalSec <= 0 {
+		s.FailoverIntervalSec = def.FailoverIntervalSec
+	} else if s.FailoverIntervalSec < 15 {
+		s.FailoverIntervalSec = 15
+	} else if s.FailoverIntervalSec > 600 {
+		s.FailoverIntervalSec = 600
+	}
+	if s.FailoverThreshold <= 0 {
+		s.FailoverThreshold = def.FailoverThreshold
+	} else if s.FailoverThreshold > 10 {
+		s.FailoverThreshold = 10
 	}
 	if strings.TrimSpace(s.FragmentPackets) == "" {
 		s.FragmentPackets = def.FragmentPackets
@@ -750,6 +770,65 @@ func GenerateEphemeralTestConfig(s AppSettings, target Node, localHTTPPort int, 
 				Network:     "tcp,udp",
 				OutboundTag: "proxy",
 			}},
+		},
+	}
+	return json.Marshal(cfg)
+}
+
+// GenerateEphemeralBatchTestConfig creates a multi-inbound Xray configuration mapping each
+// 127.0.0.1:localPorts[i] HTTP proxy inbound to targets[i], allowing a single temporary
+// low-RAM xray-core process to benchmark an entire batch of servers concurrently.
+func GenerateEphemeralBatchTestConfig(s AppSettings, targets []Node, localPorts []int, xrayMajorVersion int) ([]byte, error) {
+	if len(targets) == 0 || len(targets) != len(localPorts) {
+		return nil, errors.New("batch test targets and localPorts length mismatch")
+	}
+	sanitizeSettings(&s)
+
+	inbounds := make([]XrayInbound, 0, len(targets))
+	outbounds := make([]XrayOutbound, 0, len(targets)+1)
+	rules := make([]XrayRoutingRule, 0, len(targets))
+
+	for i, target := range targets {
+		inTag := fmt.Sprintf("test-in-%d", i)
+		outTag := fmt.Sprintf("test-out-%d", i)
+
+		inbounds = append(inbounds, XrayInbound{
+			Tag:      inTag,
+			Listen:   "127.0.0.1",
+			Port:     localPorts[i],
+			Protocol: "http",
+			Settings: map[string]any{"allowTransparent": false},
+		})
+
+		proxyOut := NormalizeOutboundForXrayVersion(target.Outbound, xrayMajorVersion, s.FWMark, s.EnableFragment)
+		proxyOut.Tag = outTag
+		outbounds = append(outbounds, proxyOut)
+
+		rules = append(rules, XrayRoutingRule{
+			Type:        "field",
+			InboundTag:  []string{inTag},
+			OutboundTag: outTag,
+		})
+	}
+
+	if s.EnableFragment {
+		outbounds = append(outbounds, buildFragmentOutbound(s))
+	}
+
+	cfg := XrayFullConfig{
+		Log: XrayLogConfig{
+			Access:   "none",
+			Loglevel: "none",
+		},
+		DNS: &XrayDNSConfig{
+			Servers:       BuildXrayDNSServers(s),
+			QueryStrategy: "UseIPv4",
+		},
+		Inbounds:  inbounds,
+		Outbounds: outbounds,
+		Routing: XrayRoutingConfig{
+			DomainStrategy: "AsIs",
+			Rules:          rules,
 		},
 	}
 	return json.Marshal(cfg)

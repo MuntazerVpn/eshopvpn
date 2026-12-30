@@ -20,8 +20,10 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -33,6 +35,11 @@ type AppServer struct {
 	store      *DataStore
 	xray       *XrayManager
 	activePort int
+
+	failoverMu       sync.Mutex
+	failoverNodeID   string
+	failoverStrikes  int
+	failoverSwitches int
 }
 
 func applyLowRAMRuntimeDefaults() {
@@ -200,6 +207,7 @@ func main() {
 	defer cancel()
 
 	go srv.subscriptionSchedulerLoop(ctx)
+	go srv.failoverWatchdogLoop(ctx)
 
 	mux := srv.buildRoutes()
 	httpServer := &http.Server{
@@ -207,7 +215,7 @@ func main() {
 		Handler:           srv.basicAuthMiddleware(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
+		WriteTimeout:      130 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
@@ -249,7 +257,9 @@ func (s *AppServer) buildRoutes() *http.ServeMux {
 	mux.HandleFunc("/api/nodes/save", s.handleNodeEditSave)
 	mux.HandleFunc("/api/nodes/share", s.handleNodeShare)
 	mux.HandleFunc("/api/nodes/select", s.handleNodeSelect)
+	mux.HandleFunc("/api/nodes/autopick", s.handleNodeAutoPick)
 	mux.HandleFunc("/api/nodes/ping", s.handleNodesPing)
+	mux.HandleFunc("/api/nodes/realping-all", s.handleNodesRealPingAll)
 	mux.HandleFunc("/api/nodes/realping", s.handleNodesRealPing)
 	mux.HandleFunc("/api/nodes", s.handleNodesDelete)
 	mux.HandleFunc("/api/logs", s.handleLogs)
@@ -942,6 +952,207 @@ func (s *AppServer) handleNodesRealPing(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+func filterNodesByGroup(nodes []Node, subID string) []Node {
+	groupFilter := strings.TrimSpace(subID)
+	if groupFilter == "" || groupFilter == "all" {
+		out := make([]Node, len(nodes))
+		copy(out, nodes)
+		return out
+	}
+	out := make([]Node, 0, len(nodes))
+	for _, n := range nodes {
+		g := n.SubID
+		if g == "" {
+			g = "manual"
+		}
+		if g == groupFilter {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func (s *AppServer) handleNodesRealPingAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		SubID    string `json:"sub_id"`
+		URL      string `json:"url"`
+		AutoPick bool   `json:"auto_pick"`
+	}
+	_ = decodeJSONBody(r, &req)
+
+	snap := s.store.Snapshot()
+	targets := filterNodesByGroup(snap.Nodes, req.SubID)
+	if len(targets) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "no servers found in this group")
+		return
+	}
+
+	testURL := strings.TrimSpace(req.URL)
+	if testURL == "" {
+		testURL = DefaultRealPingURL
+	}
+
+	timeoutSec := 25 + len(targets)*3
+	if timeoutSec > 120 {
+		timeoutSec = 120
+	}
+	batchCtx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutSec)*time.Second)
+	defer cancel()
+
+	results, err := s.xray.TestNodesBatchRealHTTPDelay(batchCtx, snap, targets, testURL)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	_ = s.store.Update(false, func(d *AppData) error {
+		for i := range d.Nodes {
+			if ms, ok := results[d.Nodes[i].ID]; ok {
+				d.Nodes[i].RealLatencyMs = ms
+			}
+		}
+		return nil
+	})
+
+	passed := 0
+	var bestNode *Node
+	for i := range targets {
+		ms := results[targets[i].ID]
+		targets[i].RealLatencyMs = ms
+		if ms > 0 {
+			passed++
+			if bestNode == nil || ms < bestNode.RealLatencyMs {
+				cp := targets[i]
+				bestNode = &cp
+			}
+		}
+	}
+
+	selectedID := ""
+	restartErr := ""
+	if req.AutoPick && bestNode != nil {
+		_ = s.store.Update(true, func(d *AppData) error {
+			d.ActiveNodeID = bestNode.ID
+			return nil
+		})
+		selectedID = bestNode.ID
+		if s.xray.IsRunning() {
+			if rErr := s.xray.Restart(s.store.Snapshot()); rErr != nil {
+				restartErr = rErr.Error()
+			}
+		}
+	}
+
+	bestID, bestName, bestMs := "", "", -1
+	if bestNode != nil {
+		bestID = bestNode.ID
+		bestName = bestNode.Name
+		bestMs = bestNode.RealLatencyMs
+		s.xray.Logf("Batch HTTP 204 test: %d/%d reachable (fastest: %s @ %d ms)", passed, len(targets), bestName, bestMs)
+	} else {
+		s.xray.Logf("Batch HTTP 204 test: 0/%d servers reachable", len(targets))
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"tested":        len(targets),
+		"passed":        passed,
+		"results":       results,
+		"best_id":       bestID,
+		"best_name":     bestName,
+		"best_ms":       bestMs,
+		"selected_id":   selectedID,
+		"restart_error": restartErr,
+	})
+}
+
+func (s *AppServer) handleNodeAutoPick(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		SubID string `json:"sub_id"`
+		URL   string `json:"url"`
+	}
+	_ = decodeJSONBody(r, &req)
+
+	snap := s.store.Snapshot()
+	targets := filterNodesByGroup(snap.Nodes, req.SubID)
+	if len(targets) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "no servers available to pick from")
+		return
+	}
+
+	best := PickFastestNode(targets, true)
+	testedNow := false
+
+	// If no server in this group has a positive Real HTTP 204 result yet, run the batch test automatically.
+	if best == nil {
+		testedNow = true
+		testURL := strings.TrimSpace(req.URL)
+		if testURL == "" {
+			testURL = DefaultRealPingURL
+		}
+		timeoutSec := 25 + len(targets)*3
+		if timeoutSec > 120 {
+			timeoutSec = 120
+		}
+		batchCtx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutSec)*time.Second)
+		results, err := s.xray.TestNodesBatchRealHTTPDelay(batchCtx, snap, targets, testURL)
+		cancel()
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		_ = s.store.Update(false, func(d *AppData) error {
+			for i := range d.Nodes {
+				if ms, ok := results[d.Nodes[i].ID]; ok {
+					d.Nodes[i].RealLatencyMs = ms
+				}
+			}
+			return nil
+		})
+		for i := range targets {
+			targets[i].RealLatencyMs = results[targets[i].ID]
+		}
+		best = PickFastestNode(targets, true)
+	}
+
+	if best == nil {
+		writeJSONError(w, http.StatusBadGateway, "no working server passed the Real HTTP 204 check")
+		return
+	}
+
+	_ = s.store.Update(true, func(d *AppData) error {
+		d.ActiveNodeID = best.ID
+		return nil
+	})
+
+	updatedSnap := s.store.Snapshot()
+	restartErr := ""
+	if s.xray.IsRunning() {
+		if rErr := s.xray.Restart(updatedSnap); rErr != nil {
+			restartErr = rErr.Error()
+		}
+	}
+	s.xray.Logf("Auto-Picked fastest server: [%s] %s (%d ms)", best.Badge, best.Name, best.RealLatencyMs)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"tested_now":    testedNow,
+		"best_id":       best.ID,
+		"best_name":     best.Name,
+		"best_ms":       best.RealLatencyMs,
+		"status":        s.xray.Status(updatedSnap.Settings.XrayBin),
+		"restart_error": restartErr,
+	})
+}
+
 func (s *AppServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -1318,6 +1529,191 @@ func (s *AppServer) subscriptionSchedulerLoop(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// failoverWatchdogLoop monitors the active tunnel only when Smart Auto-Failover is enabled
+// and xray-core is running (0% CPU when disabled or stopped).
+func (s *AppServer) failoverWatchdogLoop(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	var lastCheck time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			snap := s.store.Snapshot()
+			if !snap.Settings.EnableFailover || !s.xray.IsRunning() || len(snap.Nodes) < 2 {
+				continue
+			}
+			interval := time.Duration(snap.Settings.FailoverIntervalSec) * time.Second
+			if interval < 15*time.Second {
+				interval = 60 * time.Second
+			}
+			if !lastCheck.IsZero() && time.Since(lastCheck) < interval {
+				continue
+			}
+			lastCheck = time.Now()
+
+			checkCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+			_, _, _ = s.evaluateFailoverOnce(checkCtx, DefaultRealPingURL)
+			cancel()
+		}
+	}
+}
+
+// evaluateFailoverOnce checks the active node via HTTP 204 and, once consecutive failures
+// reach FailoverThreshold, switches automatically to the fastest reachable backup server.
+func (s *AppServer) evaluateFailoverOnce(ctx context.Context, testURL string) (bool, string, error) {
+	s.failoverMu.Lock()
+	defer s.failoverMu.Unlock()
+
+	snap := s.store.Snapshot()
+	if !snap.Settings.EnableFailover || !s.xray.IsRunning() || len(snap.Nodes) < 2 {
+		s.failoverStrikes = 0
+		return false, "", nil
+	}
+
+	activeNode, err := GetActiveNode(snap)
+	if err != nil {
+		return false, "", err
+	}
+
+	if s.failoverNodeID != activeNode.ID {
+		s.failoverNodeID = activeNode.ID
+		s.failoverStrikes = 0
+	}
+
+	if strings.TrimSpace(testURL) == "" {
+		testURL = DefaultRealPingURL
+	}
+
+	ms, checkErr := s.xray.TestNodeRealHTTPDelay(ctx, snap, *activeNode, testURL)
+	if checkErr != nil || ms <= 0 {
+		ms = -1
+	}
+	_ = s.store.Update(false, func(d *AppData) error {
+		for i := range d.Nodes {
+			if d.Nodes[i].ID == activeNode.ID {
+				d.Nodes[i].RealLatencyMs = ms
+				break
+			}
+		}
+		return nil
+	})
+
+	if checkErr == nil && ms > 0 {
+		if s.failoverStrikes > 0 {
+			s.xray.Logf("Auto-Failover: active server %q recovered (%d ms)", activeNode.Name, ms)
+		}
+		s.failoverStrikes = 0
+		return false, activeNode.ID, nil
+	}
+
+	s.failoverStrikes++
+	threshold := snap.Settings.FailoverThreshold
+	if threshold <= 0 {
+		threshold = 2
+	}
+	s.xray.Logf("Auto-Failover: active server %q failed HTTP 204 check (%d/%d)",
+		activeNode.Name, s.failoverStrikes, threshold)
+
+	if s.failoverStrikes < threshold {
+		return false, activeNode.ID, checkErr
+	}
+
+	// Build candidate list excluding the failing active node, prioritizing previously fast servers.
+	candidates := make([]Node, 0, len(snap.Nodes)-1)
+	for _, n := range snap.Nodes {
+		if n.ID != activeNode.ID {
+			candidates = append(candidates, n)
+		}
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		ri, rj := candidates[i].RealLatencyMs, candidates[j].RealLatencyMs
+		if ri > 0 && rj > 0 {
+			return ri < rj
+		}
+		if ri > 0 || rj > 0 {
+			return ri > 0
+		}
+		ti, tj := candidates[i].LatencyMs, candidates[j].LatencyMs
+		if ti > 0 && tj > 0 {
+			return ti < tj
+		}
+		if ti > 0 || tj > 0 {
+			return ti > 0
+		}
+		return false
+	})
+
+	var chosen *Node
+	const probeBatchSize = 8
+	for start := 0; start < len(candidates); start += probeBatchSize {
+		if ctx.Err() != nil {
+			break
+		}
+		end := start + probeBatchSize
+		if end > len(candidates) {
+			end = len(candidates)
+		}
+		batch := candidates[start:end]
+
+		resMap, bErr := s.xray.TestNodesBatchRealHTTPDelay(ctx, snap, batch, testURL)
+		if bErr != nil {
+			break
+		}
+		_ = s.store.Update(false, func(d *AppData) error {
+			for i := range d.Nodes {
+				if v, ok := resMap[d.Nodes[i].ID]; ok {
+					d.Nodes[i].RealLatencyMs = v
+				}
+			}
+			return nil
+		})
+		for i := range batch {
+			batch[i].RealLatencyMs = resMap[batch[i].ID]
+		}
+		if best := PickFastestNode(batch, true); best != nil {
+			chosen = best
+			break
+		}
+	}
+
+	if chosen == nil {
+		s.failoverStrikes = threshold
+		s.xray.Logf("Auto-Failover: all %d backup servers failed HTTP 204 check (WAN may be offline); keeping %q",
+			len(candidates), activeNode.Name)
+		return false, activeNode.ID, errors.New("no reachable backup server available")
+	}
+
+	// Abort switch if the user manually stopped the tunnel or switched server during probing.
+	latestSnap := s.store.Snapshot()
+	if !s.xray.IsRunning() || latestSnap.ActiveNodeID != activeNode.ID {
+		s.failoverStrikes = 0
+		return false, latestSnap.ActiveNodeID, nil
+	}
+
+	if uErr := s.store.Update(true, func(d *AppData) error {
+		d.ActiveNodeID = chosen.ID
+		return nil
+	}); uErr != nil {
+		return false, activeNode.ID, uErr
+	}
+
+	s.failoverNodeID = chosen.ID
+	s.failoverStrikes = 0
+	s.failoverSwitches++
+
+	rErr := s.xray.Restart(s.store.Snapshot())
+	if rErr != nil {
+		s.xray.Logf("Auto-Failover: selected %q (%d ms) but restart failed: %v", chosen.Name, chosen.RealLatencyMs, rErr)
+		return true, chosen.ID, rErr
+	}
+	s.xray.Logf("Auto-Failover: switched from %q to fastest working server %q (%d ms)",
+		activeNode.Name, chosen.Name, chosen.RealLatencyMs)
+	return true, chosen.ID, nil
 }
 
 func ensureValidActiveNode(d *AppData) {

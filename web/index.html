@@ -922,6 +922,9 @@
           <h2 class="card-title">Servers (<span id="nodeCountLabel">0</span>)</h2>
           <div class="btn-row">
             <button class="btn btn-sm" id="btnPingGroup" onclick="pingCurrentGroup()">TCP Ping All</button>
+            <button class="btn btn-sm" id="btnRealPingAll" onclick="testAllRealPing()">Test All (204)</button>
+            <button class="btn btn-sm" id="btnSortBest" onclick="toggleSortByBest()">Sort: Best</button>
+            <button class="btn btn-sm btn-primary" id="btnAutoPickFastest" onclick="autoPickFastestNode()">Auto-Pick Fastest</button>
             <button class="btn btn-sm" id="btnUpdateSubs" onclick="refreshSubscriptions('')">Update Subs</button>
           </div>
         </div>
@@ -968,6 +971,37 @@
         </div>
       </div>
 
+      <!-- Smart Auto-Failover -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Smart Auto-Failover</h2>
+        </div>
+
+        <div class="switch-row">
+          <div class="switch-info">
+            <strong>Auto-Switch When Active Server Drops</strong>
+            <span>Checks active tunnel via HTTP 204 and automatically switches to the fastest working backup server</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="setEnableFailover" onchange="toggleFailoverFields()">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div id="failoverFieldsWrap" style="margin-top: 12px;">
+          <div class="field-grid">
+            <div class="field">
+              <label class="lbl" for="setFailoverInterval">Check Interval (seconds)</label>
+              <input type="number" id="setFailoverInterval" min="15" max="600" placeholder="60">
+            </div>
+            <div class="field">
+              <label class="lbl" for="setFailoverThreshold">Failures Before Switch</label>
+              <input type="number" id="setFailoverThreshold" min="1" max="10" placeholder="2">
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- DPI & CDN Bypass -->
       <div class="card">
         <div class="card-header">
@@ -1010,7 +1044,7 @@
       <!-- Transparent Proxy & Core Service -->
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">Transparent Proxy &amp; TProxy Port</h2>
+          <h2 class="card-title">Transparent Proxy &amp; IPv6 Leak Protection</h2>
         </div>
 
         <div class="switch-row">
@@ -1020,6 +1054,17 @@
           </div>
           <label class="switch">
             <input type="checkbox" id="setEnableTProxy">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="switch-row">
+          <div class="switch-info">
+            <strong>Block IPv6 Leak &amp; App Lag</strong>
+            <span>Rejects WAN IPv6 bypass leaks so iPhone &amp; Android apps lock onto fast IPv4 TProxy with zero delay</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="setBlockIPv6">
             <span class="slider"></span>
           </label>
         </div>
@@ -1751,10 +1796,20 @@
         : (running ? 'Connected & Routing' : 'Disconnected');
       stateTitle.className = 'hero-state' + ((!powerBusy && running) ? ' running' : '');
 
-      var metaText = running
-        ? ('PID ' + st.pid + (st.tproxy_active ? ' · LAN TProxy Active' : ' · TProxy Inactive'))
-        : (st.last_error ? ('Last error: ' + st.last_error) : 'Ready — tap START to enable tunnel');
-      document.getElementById('homeStateMeta').textContent = metaText;
+      var metaParts = [];
+      if (running) {
+        metaParts.push('PID ' + st.pid);
+        metaParts.push(st.tproxy_active ? 'LAN TProxy Active' : 'TProxy Inactive');
+        if (st.block_ipv6_active || (st.tproxy_active && s.block_ipv6 !== false)) {
+          metaParts.push('IPv6 Leak Blocked');
+        }
+        if (st.failover_active || s.enable_failover) {
+          metaParts.push('Auto-Failover ON');
+        }
+      } else {
+        metaParts.push(st.last_error ? ('Last error: ' + st.last_error) : 'Ready — tap START to enable tunnel');
+      }
+      document.getElementById('homeStateMeta').textContent = metaParts.join(' · ');
 
       document.getElementById('metricMode').textContent = s.enable_tproxy ? 'nftables TProxy' : 'TProxy Disabled';
       document.getElementById('metricFragment').textContent = s.enable_fragment
@@ -1803,9 +1858,33 @@
       }
     }
 
+    var sortByBest = false;
+
+    function nodeLatencyRank(nd) {
+      var r = Number(nd.real_latency_ms) || 0;
+      var t = Number(nd.latency_ms) || 0;
+      if (r > 0) return { tier: 0, primary: r, secondary: t > 0 ? t : 999999 };
+      if (r === 0 && t > 0) return { tier: 1, primary: t, secondary: 999999 };
+      if (r === 0 && t === 0) return { tier: 2, primary: 999999, secondary: 999999 };
+      return { tier: 3, primary: 999999, secondary: 999999 };
+    }
+
+    function toggleSortByBest() {
+      sortByBest = !sortByBest;
+      renderConfigsTab();
+      showToast(sortByBest ? 'Sorted by fastest HTTP 204 / Ping' : 'Default server order restored');
+    }
+
     function renderConfigsTab() {
       var subs = appState.subscriptions || [];
       var nodes = appState.nodes || [];
+
+      var sortBtn = document.getElementById('btnSortBest');
+      if (sortBtn) {
+        sortBtn.style.borderColor = sortByBest ? 'var(--accent)' : '';
+        sortBtn.style.color = sortByBest ? '#5eead4' : '';
+        sortBtn.textContent = sortByBest ? 'Sort: Best ✓' : 'Sort: Best';
+      }
 
       // Validate currentFilter
       if (currentFilter !== 'all' && currentFilter !== 'manual') {
@@ -1859,6 +1938,15 @@
         if (currentFilter === 'all' || g === currentFilter) {
           filtered.push(item);
         }
+      }
+      if (sortByBest && filtered.length > 1) {
+        filtered.sort(function(a, b) {
+          var ra = nodeLatencyRank(a);
+          var rb = nodeLatencyRank(b);
+          if (ra.tier !== rb.tier) return ra.tier - rb.tier;
+          if (ra.primary !== rb.primary) return ra.primary - rb.primary;
+          return ra.secondary - rb.secondary;
+        });
       }
       document.getElementById('nodeCountLabel').textContent = String(filtered.length);
 
@@ -2080,6 +2168,70 @@
         showToast(err.message, true);
       } finally {
         btn.disabled = false;
+      }
+    }
+
+    async function testAllRealPing() {
+      var btn = document.getElementById('btnRealPingAll');
+      var origText = btn ? btn.textContent : 'Test All (204)';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Testing 204...';
+      }
+      var payload = {};
+      if (currentFilter !== 'all') payload.sub_id = currentFilter;
+      try {
+        var res = await apiJSON('/api/nodes/realping-all?_t=' + Date.now(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        }, 120000);
+        sortByBest = true;
+        await fetchStatus(false);
+        if (res.passed > 0) {
+          showToast('HTTP 204: ' + res.passed + '/' + res.tested + ' online · Fastest: ' + res.best_name + ' (' + res.best_ms + ' ms)');
+        } else {
+          showToast('HTTP 204: 0/' + res.tested + ' servers passed', true);
+        }
+      } catch (err) {
+        showToast('Batch HTTP 204 test failed: ' + err.message, true);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
+      }
+    }
+
+    async function autoPickFastestNode() {
+      var btn = document.getElementById('btnAutoPickFastest');
+      var origText = btn ? btn.textContent : 'Auto-Pick Fastest';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Picking...';
+      }
+      var payload = {};
+      if (currentFilter !== 'all') payload.sub_id = currentFilter;
+      try {
+        var res = await apiJSON('/api/nodes/autopick?_t=' + Date.now(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        }, 120000);
+        sortByBest = true;
+        await fetchStatus(false);
+        if (res.restart_error) {
+          showToast('Picked ' + res.best_name + ', but restart failed: ' + res.restart_error, true);
+        } else {
+          showToast('Selected fastest: ' + res.best_name + ' (' + res.best_ms + ' ms)');
+        }
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
       }
     }
 
@@ -2373,6 +2525,11 @@
       document.getElementById('fragmentFieldsWrap').style.opacity = on ? '1' : '0.55';
     }
 
+    function toggleFailoverFields() {
+      var on = document.getElementById('setEnableFailover').checked;
+      document.getElementById('failoverFieldsWrap').style.opacity = on ? '1' : '0.55';
+    }
+
     function populateSettingsForm(s) {
       var primaryDns = (s.primaryDns != null && String(s.primaryDns).trim() !== '')
         ? String(s.primaryDns).trim()
@@ -2385,6 +2542,11 @@
       document.getElementById('setSecondaryDNS').value = secondaryDns;
       document.getElementById('setDNSPreset').value = detectDNSPresetKey(primaryDns, secondaryDns);
 
+      document.getElementById('setEnableFailover').checked = !!s.enable_failover;
+      document.getElementById('setFailoverInterval').value = s.failover_interval_sec || 60;
+      document.getElementById('setFailoverThreshold').value = s.failover_threshold || 2;
+      toggleFailoverFields();
+
       document.getElementById('setEnableFragment').checked = !!s.enable_fragment;
       document.getElementById('setFragPackets').value = s.fragment_packets || 'tlshello';
       document.getElementById('setFragLength').value = s.fragment_length || '10-20';
@@ -2392,6 +2554,7 @@
       toggleFragmentFields();
 
       document.getElementById('setEnableTProxy').checked = !!s.enable_tproxy;
+      document.getElementById('setBlockIPv6').checked = (s.block_ipv6 !== false);
       document.getElementById('setAutoStart').checked = !!s.auto_start;
       document.getElementById('setTProxyPort').value = s.tproxy_port || 12345;
       document.getElementById('setFWMark').value = s.fwmark || 255;
@@ -2437,10 +2600,14 @@
         tproxy_script: cur.tproxy_script || '/etc/eshopvpn/tproxy.sh',
         enable_tproxy: document.getElementById('setEnableTProxy').checked,
         tproxy_port: parseInt(document.getElementById('setTProxyPort').value, 10) || 12345,
+        block_ipv6: document.getElementById('setBlockIPv6').checked,
         fwmark: parseInt(document.getElementById('setFWMark').value, 10) || 255,
         log_level: document.getElementById('setLogLevel').value,
         auto_start: document.getElementById('setAutoStart').checked,
         auto_update_mins: parseInt(document.getElementById('setAutoUpdateMins').value, 10) || 0,
+        enable_failover: document.getElementById('setEnableFailover').checked,
+        failover_interval_sec: parseInt(document.getElementById('setFailoverInterval').value, 10) || 60,
+        failover_threshold: parseInt(document.getElementById('setFailoverThreshold').value, 10) || 2,
         enable_fragment: document.getElementById('setEnableFragment').checked,
         fragment_packets: document.getElementById('setFragPackets').value,
         fragment_length: document.getElementById('setFragLength').value.trim() || '10-20',

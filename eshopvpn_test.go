@@ -1110,3 +1110,249 @@ br-lan	001FA8C0	00000000	0001	0	0	0	00FFFFFF	0	0	0
 	}
 }
 
+func TestBatchRealHTTP204AutoPickAndSmartFailover(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Python3 mock xray binary that honors both live tproxy-in configs and single/batch test HTTP proxy inbounds,
+	// simulating distinct per-server latencies based on outbound target address:
+	//   - 198.51.100.1 -> Dead server (HTTP 502)
+	//   - 198.51.100.2 -> Slow working server (~160 ms, HTTP 204)
+	//   - 198.51.100.3 -> Fast working server (~10 ms, HTTP 204)
+	mockXray := filepath.Join(tmpDir, "mock-xray-smart")
+	pyMock := `#!/usr/bin/env python3
+import json, signal, socket, sys, threading, time
+
+args = sys.argv[1:]
+if len(args) >= 1 and args[0] == "version":
+    print("Xray 25.1.30 (Xray, Penetrates Everything.)")
+    sys.exit(0)
+if "-test" in args:
+    sys.exit(0)
+
+conf_path = args[args.index("-c") + 1]
+with open(conf_path, "r") as f:
+    cfg = json.load(f)
+
+out_addr = {}
+for ob in cfg.get("outbounds", []):
+    tag = ob.get("tag", "")
+    vnext = ob.get("settings", {}).get("vnext", [])
+    if vnext:
+        out_addr[tag] = vnext[0].get("address", "")
+
+in_to_out = {}
+for rule in cfg.get("routing", {}).get("rules", []):
+    for itag in rule.get("inboundTag", []):
+        in_to_out[itag] = rule.get("outboundTag", "proxy")
+
+def serve_http_inbound(port, target_ip):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", port))
+    srv.listen(16)
+    while True:
+        try:
+            conn, _ = srv.accept()
+        except Exception:
+            return
+        def handle(c, ip):
+            try:
+                c.recv(4096)
+                if ip == "198.51.100.1":
+                    c.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                elif ip == "198.51.100.2":
+                    time.sleep(0.16)
+                    c.sendall(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                else:
+                    time.sleep(0.01)
+                    c.sendall(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            finally:
+                c.close()
+        threading.Thread(target=handle, args=(conn, target_ip), daemon=True).start()
+
+for ib in cfg.get("inbounds", []):
+    if ib.get("protocol") == "http":
+        itag = ib.get("tag", "")
+        otag = in_to_out.get(itag, "proxy")
+        ip = out_addr.get(otag, "")
+        threading.Thread(target=serve_http_inbound, args=(int(ib["port"]), ip), daemon=True).start()
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+while True:
+    time.sleep(1)
+`
+	if err := os.WriteFile(mockXray, []byte(pyMock), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	nDead, err := ParseLink("vless://b831381d-6324-4d53-ad4f-8cda48b30811@198.51.100.1:443?type=ws&security=tls&sni=example.com#DeadServer", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nDead.ID = "node-dead"
+
+	nSlow, err := ParseLink("vless://b831381d-6324-4d53-ad4f-8cda48b30811@198.51.100.2:443?type=ws&security=tls&sni=example.com#SlowServer", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nSlow.ID = "node-slow"
+
+	nFast, err := ParseLink("vless://b831381d-6324-4d53-ad4f-8cda48b30811@198.51.100.3:443?type=ws&security=tls&sni=example.com#FastServer", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nFast.ID = "node-fast"
+
+	store, err := LoadDataStore(filepath.Join(tmpDir, "data.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Update(true, func(d *AppData) error {
+		d.Settings.XrayBin = mockXray
+		d.Settings.XrayConfPath = filepath.Join(tmpDir, "xray-config.json")
+		d.Settings.EnableTProxy = false
+		d.Settings.EnableFailover = true
+		d.Settings.FailoverIntervalSec = 30
+		d.Settings.FailoverThreshold = 2
+		d.Nodes = []Node{*nDead, *nSlow, *nFast}
+		d.ActiveNodeID = nDead.ID
+		return nil
+	})
+
+	srv := &AppServer{store: store, xray: NewXrayManager(), activePort: 2017}
+	ts := httptest.NewServer(srv.buildRoutes())
+	defer ts.Close()
+	defer srv.xray.Stop()
+
+	// 1. Batch Real HTTP 204 test (/api/nodes/realping-all)
+	batchReq, _ := json.Marshal(map[string]any{"url": "http://cp.cloudflare.com/generate_204"})
+	batchResp, err := http.Post(ts.URL+"/api/nodes/realping-all", "application/json", bytes.NewReader(batchReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batchBody struct {
+		OK       bool           `json:"ok"`
+		Tested   int            `json:"tested"`
+		Passed   int            `json:"passed"`
+		Results  map[string]int `json:"results"`
+		BestID   string         `json:"best_id"`
+		BestName string         `json:"best_name"`
+		BestMs   int            `json:"best_ms"`
+	}
+	_ = json.NewDecoder(batchResp.Body).Decode(&batchBody)
+	_ = batchResp.Body.Close()
+
+	if !batchBody.OK || batchBody.Tested != 3 || batchBody.Passed != 2 {
+		t.Fatalf("unexpected batch HTTP 204 summary: %+v", batchBody)
+	}
+	if batchBody.Results["node-dead"] != -1 {
+		t.Fatalf("expected dead server to report -1, got %d", batchBody.Results["node-dead"])
+	}
+	if batchBody.BestID != "node-fast" || batchBody.Results["node-fast"] >= batchBody.Results["node-slow"] {
+		t.Fatalf("expected node-fast to win over node-slow: results=%+v best=%s", batchBody.Results, batchBody.BestID)
+	}
+
+	// 2. Auto-Pick Fastest (/api/nodes/autopick) must select node-fast immediately
+	pickResp, err := http.Post(ts.URL+"/api/nodes/autopick", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pickBody struct {
+		OK       bool   `json:"ok"`
+		BestID   string `json:"best_id"`
+		BestName string `json:"best_name"`
+	}
+	_ = json.NewDecoder(pickResp.Body).Decode(&pickBody)
+	_ = pickResp.Body.Close()
+	if !pickBody.OK || pickBody.BestID != "node-fast" || store.Snapshot().ActiveNodeID != "node-fast" {
+		t.Fatalf("Auto-Pick Fastest did not select node-fast: body=%+v active=%s", pickBody, store.Snapshot().ActiveNodeID)
+	}
+
+	// 3. Smart Auto-Failover Watchdog: switch active node back to node-dead, start tunnel, and trigger 2 strikes
+	_ = store.Update(true, func(d *AppData) error {
+		d.ActiveNodeID = "node-dead"
+		return nil
+	})
+	startResp, err := http.Post(ts.URL+"/api/start", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = startResp.Body.Close()
+	if !srv.xray.IsRunning() {
+		t.Fatalf("expected tunnel to be running before failover test")
+	}
+	oldPID := srv.xray.Status(mockXray).PID
+
+	// Strike 1 (below threshold=2): must NOT switch yet
+	switched1, cur1, _ := srv.evaluateFailoverOnce(context.Background(), "http://cp.cloudflare.com/generate_204")
+	if switched1 || cur1 != "node-dead" || store.Snapshot().ActiveNodeID != "node-dead" {
+		t.Fatalf("expected strike 1/2 to keep node-dead, got switched=%v cur=%s", switched1, cur1)
+	}
+
+	// Strike 2 (reaches threshold=2): must probe backups and switch automatically to fastest server (node-fast)
+	switched2, newID, fErr := srv.evaluateFailoverOnce(context.Background(), "http://cp.cloudflare.com/generate_204")
+	if fErr != nil || !switched2 || newID != "node-fast" {
+		t.Fatalf("expected strike 2/2 to auto-failover to node-fast, got switched=%v newID=%s err=%v", switched2, newID, fErr)
+	}
+	if store.Snapshot().ActiveNodeID != "node-fast" {
+		t.Fatalf("store ActiveNodeID not updated to node-fast: %s", store.Snapshot().ActiveNodeID)
+	}
+	stAfter := srv.xray.Status(mockXray)
+	if !stAfter.Running || stAfter.ActiveNodeID != "node-fast" || stAfter.PID == oldPID {
+		t.Fatalf("expected xray-core to restart onto node-fast (oldPID=%d status=%+v)", oldPID, stAfter)
+	}
+}
+
+func TestIPv6LeakProtectionAssetsAndSettings(t *testing.T) {
+	// 1. Default settings must enable BlockIPv6 by default
+	def := DefaultSettings()
+	if !def.BlockIPv6 {
+		t.Fatalf("expected DefaultSettings().BlockIPv6 to be true")
+	}
+	if def.EnableFailover || def.FailoverIntervalSec != 60 || def.FailoverThreshold != 2 {
+		t.Fatalf("unexpected default failover settings: %+v", def)
+	}
+
+	// 2. Verify scripts/tproxy.sh implements BLOCK_IPV6 forward reject + drop fallback while preserving reserved_v6
+	tpBytes, err := os.ReadFile("scripts/tproxy.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := string(tpBytes)
+	for _, token := range []string{
+		`BLOCK_IPV6="${BLOCK_IPV6:-1}"`,
+		"chain forward",
+		"ip6 daddr @reserved_v6 return",
+		"meta nfproto ipv6 meta l4proto tcp reject with tcp reset",
+		"meta nfproto ipv6 drop",
+	} {
+		if !strings.Contains(tp, token) {
+			t.Fatalf("scripts/tproxy.sh missing IPv6 leak protection rule %q", token)
+		}
+	}
+
+	// 3. Verify Web UI exposes Test All (204), Sort: Best, Auto-Pick Fastest, Smart Auto-Failover, and Block IPv6 Leak
+	htmlBytes, err := os.ReadFile("web/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(htmlBytes)
+	for _, token := range []string{
+		"Test All (204)",
+		"Sort: Best",
+		"Auto-Pick Fastest",
+		"/api/nodes/realping-all",
+		"/api/nodes/autopick",
+		"Smart Auto-Failover",
+		"setEnableFailover",
+		"Block IPv6 Leak",
+		"setBlockIPv6",
+	} {
+		if !strings.Contains(html, token) {
+			t.Fatalf("web/index.html missing expected UI token %q", token)
+		}
+	}
+}
+
+

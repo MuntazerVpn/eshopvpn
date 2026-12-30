@@ -20,6 +20,8 @@ FWMARK="${FWMARK:-1}"
 ROUTE_TABLE="${ROUTE_TABLE:-100}"
 # Set ENABLE_IPV6=1 to transparently proxy LAN IPv6 TCP/UDP in addition to IPv4
 ENABLE_IPV6="${ENABLE_IPV6:-0}"
+# Set BLOCK_IPV6=1 (default when ENABLE_IPV6=0) to reject/block WAN IPv6 leaks & eliminate iOS/Android IPv6 fallback lag
+BLOCK_IPV6="${BLOCK_IPV6:-1}"
 # Default 0: cleanly bypass router-originated traffic and only intercept LAN client traffic
 PROXY_ROUTER_SELF="${PROXY_ROUTER_SELF:-0}"
 
@@ -34,6 +36,8 @@ load_kmods() {
 	if command -v modprobe >/dev/null 2>&1; then
 		modprobe nft_tproxy >/dev/null 2>&1 || true
 		modprobe nft_socket >/dev/null 2>&1 || true
+		modprobe nft_reject >/dev/null 2>&1 || true
+		modprobe nft_reject_inet >/dev/null 2>&1 || true
 	fi
 }
 
@@ -66,52 +70,30 @@ cleanup_rules() {
 	ip -6 route flush table "$ROUTE_TABLE" 2>/dev/null || true
 }
 
-start_tproxy() {
-	check_deps
-	cleanup_rules
+apply_nft_ruleset() {
+	v6_block_mode="$1"
+	FORWARD_CHAIN=""
 
-	# 1. Policy routing so packets marked with FWMARK deliver locally to Xray dokodemo-door
-	if ! ip -4 rule add fwmark "$FWMARK" table "$ROUTE_TABLE"; then
-		echo "[eshopvpn-tproxy] ERROR: 'ip -4 rule add' failed (is ip-full installed?)" >&2
-		cleanup_rules
-		exit 1
-	fi
-	if ! ip -4 route add local 0.0.0.0/0 dev lo table "$ROUTE_TABLE"; then
-		echo "[eshopvpn-tproxy] ERROR: 'ip -4 route add local' failed" >&2
-		cleanup_rules
-		exit 1
-	fi
-
-	IPV6_PREROUTING_RULE=""
-	IPV6_OUTPUT_RULE=""
-	if [ "$ENABLE_IPV6" = "1" ]; then
-		if ! ip -6 rule add fwmark "$FWMARK" table "$ROUTE_TABLE" || \
-		   ! ip -6 route add local ::/0 dev lo table "$ROUTE_TABLE"; then
-			echo "[eshopvpn-tproxy] ERROR: IPv6 policy routing setup failed" >&2
-			cleanup_rules
-			exit 1
-		fi
-		IPV6_PREROUTING_RULE="meta nfproto ipv6 meta l4proto { tcp, udp } tproxy ip6 to [::1]:$TPROXY_PORT meta mark set $FWMARK accept"
-		IPV6_OUTPUT_RULE="meta nfproto ipv6 meta l4proto { tcp, udp } meta mark set $FWMARK"
-	fi
-
-	OUTPUT_CHAIN=""
-	if [ "$PROXY_ROUTER_SELF" = "1" ]; then
-		OUTPUT_CHAIN="
-	chain output {
-		type route hook output priority mangle; policy accept;
-		meta mark $XRAY_MARK return
-		fib daddr type { local, broadcast, multicast, anycast } return
-		ip daddr @reserved_v4 return
+	if [ "$ENABLE_IPV6" != "1" ] && [ "$BLOCK_IPV6" = "1" ]; then
+		if [ "$v6_block_mode" = "reject" ]; then
+			FORWARD_CHAIN="
+	chain forward {
+		type filter hook forward priority filter - 5; policy accept;
 		ip6 daddr @reserved_v6 return
-		udp dport 53 return
-		tcp dport 53 return
-		meta nfproto ipv4 meta l4proto { tcp, udp } meta mark set $FWMARK
-		$IPV6_OUTPUT_RULE
+		meta nfproto ipv6 meta l4proto tcp reject with tcp reset
+		meta nfproto ipv6 reject
 	}"
+		else
+			FORWARD_CHAIN="
+	chain forward {
+		type filter hook forward priority filter - 5; policy accept;
+		ip6 daddr @reserved_v6 return
+		meta nfproto ipv6 drop
+	}"
+		fi
 	fi
 
-	# 2. Load atomic nftables TProxy ruleset in isolated `table inet eshopvpn`
+	# Load atomic nftables TProxy ruleset in isolated `table inet eshopvpn`
 	# Note: 240.0.0.0/4 covers 240.0.0.0 - 255.255.255.255 (including 255.255.255.255/32),
 	# avoiding nftables interval overlap errors across all kernel/nft versions.
 	if ! nft -f - <<EOF
@@ -175,13 +157,69 @@ table inet $NFT_TABLE {
 		meta nfproto ipv4 meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:$TPROXY_PORT meta mark set $FWMARK accept
 		$IPV6_PREROUTING_RULE
 	}
+	$FORWARD_CHAIN
 	$OUTPUT_CHAIN
 }
 EOF
 	then
-		echo "[eshopvpn-tproxy] ERROR: nftables failed to load TProxy ruleset (ensure kmod-nft-tproxy and kmod-nft-socket are installed)" >&2
+		return 1
+	fi
+	return 0
+}
+
+start_tproxy() {
+	check_deps
+	cleanup_rules
+
+	# 1. Policy routing so packets marked with FWMARK deliver locally to Xray dokodemo-door
+	if ! ip -4 rule add fwmark "$FWMARK" table "$ROUTE_TABLE"; then
+		echo "[eshopvpn-tproxy] ERROR: 'ip -4 rule add' failed (is ip-full installed?)" >&2
 		cleanup_rules
 		exit 1
+	fi
+	if ! ip -4 route add local 0.0.0.0/0 dev lo table "$ROUTE_TABLE"; then
+		echo "[eshopvpn-tproxy] ERROR: 'ip -4 route add local' failed" >&2
+		cleanup_rules
+		exit 1
+	fi
+
+	IPV6_PREROUTING_RULE=""
+	IPV6_OUTPUT_RULE=""
+	if [ "$ENABLE_IPV6" = "1" ]; then
+		if ! ip -6 rule add fwmark "$FWMARK" table "$ROUTE_TABLE" || \
+		   ! ip -6 route add local ::/0 dev lo table "$ROUTE_TABLE"; then
+			echo "[eshopvpn-tproxy] ERROR: IPv6 policy routing setup failed" >&2
+			cleanup_rules
+			exit 1
+		fi
+		IPV6_PREROUTING_RULE="meta nfproto ipv6 meta l4proto { tcp, udp } tproxy ip6 to [::1]:$TPROXY_PORT meta mark set $FWMARK accept"
+		IPV6_OUTPUT_RULE="meta nfproto ipv6 meta l4proto { tcp, udp } meta mark set $FWMARK"
+	fi
+
+	OUTPUT_CHAIN=""
+	if [ "$PROXY_ROUTER_SELF" = "1" ]; then
+		OUTPUT_CHAIN="
+	chain output {
+		type route hook output priority mangle; policy accept;
+		meta mark $XRAY_MARK return
+		fib daddr type { local, broadcast, multicast, anycast } return
+		ip daddr @reserved_v4 return
+		ip6 daddr @reserved_v6 return
+		udp dport 53 return
+		tcp dport 53 return
+		meta nfproto ipv4 meta l4proto { tcp, udp } meta mark set $FWMARK
+		$IPV6_OUTPUT_RULE
+	}"
+	fi
+
+	# 2. Load atomic nftables ruleset (prefer fast TCP-RST/ICMPv6 reject for instant IPv4 fallback; fallback to drop if kmod-nft-reject missing)
+	if ! apply_nft_ruleset "reject" 2>/dev/null; then
+		nft delete table inet "$NFT_TABLE" >/dev/null 2>&1 || true
+		if ! apply_nft_ruleset "drop"; then
+			echo "[eshopvpn-tproxy] ERROR: nftables failed to load TProxy ruleset (ensure kmod-nft-tproxy and kmod-nft-socket are installed)" >&2
+			cleanup_rules
+			exit 1
+		fi
 	fi
 
 	if ! nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
@@ -190,7 +228,7 @@ EOF
 		exit 1
 	fi
 
-	echo "[eshopvpn-tproxy] ACTIVE (port=$TPROXY_PORT, xray_mark=$XRAY_MARK, fwmark=$FWMARK, table=$ROUTE_TABLE)"
+	echo "[eshopvpn-tproxy] ACTIVE (port=$TPROXY_PORT, xray_mark=$XRAY_MARK, fwmark=$FWMARK, table=$ROUTE_TABLE, block_ipv6=$BLOCK_IPV6)"
 }
 
 status_tproxy() {

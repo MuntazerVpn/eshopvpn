@@ -84,16 +84,18 @@ func (rb *LogRingBuffer) Clear() {
 
 // ServiceStatus describes the live state of xray-core and nftables TProxy.
 type ServiceStatus struct {
-	Running        bool   `json:"running"`
-	PID            int    `json:"pid"`
-	UptimeSec      int64  `json:"uptime_sec"`
-	XrayVersion    string `json:"xray_version"`
-	XrayMajor      int    `json:"xray_major"`
-	ActiveNodeID   string `json:"active_node_id"`
-	ActiveNodeName string `json:"active_node_name"`
-	TProxyActive   bool   `json:"tproxy_active"`
-	FragmentActive bool   `json:"fragment_active"`
-	LastError      string `json:"last_error,omitempty"`
+	Running         bool   `json:"running"`
+	PID             int    `json:"pid"`
+	UptimeSec       int64  `json:"uptime_sec"`
+	XrayVersion     string `json:"xray_version"`
+	XrayMajor       int    `json:"xray_major"`
+	ActiveNodeID    string `json:"active_node_id"`
+	ActiveNodeName  string `json:"active_node_name"`
+	TProxyActive    bool   `json:"tproxy_active"`
+	BlockIPv6Active bool   `json:"block_ipv6_active"`
+	FailoverActive  bool   `json:"failover_active"`
+	FragmentActive  bool   `json:"fragment_active"`
+	LastError       string `json:"last_error,omitempty"`
 }
 
 // XrayManager supervises the xray-core child process, coordinates nftables TProxy setup/teardown,
@@ -305,6 +307,8 @@ func (m *XrayManager) Status(binPath string) ServiceStatus {
 		st.UptimeSec = int64(time.Since(m.startedAt).Seconds())
 		st.ActiveNodeID = m.activeNodeID
 		st.ActiveNodeName = m.activeName
+		st.BlockIPv6Active = m.tproxyActive && m.lastSettings.BlockIPv6
+		st.FailoverActive = m.lastSettings.EnableFailover
 		st.FragmentActive = m.lastSettings.EnableFragment
 	}
 	return st
@@ -492,7 +496,12 @@ func (m *XrayManager) startLocked(d AppData) error {
 			m.mu.Lock()
 			m.tproxyActive = true
 			m.mu.Unlock()
-			m.Logf("Applied nftables TProxy rules (port %d, mark 0x%x, QUIC UDP/443 blocked)", d.Settings.TProxyPort, d.Settings.FWMark)
+			v6Note := "IPv6-Leak-Blocked"
+			if !d.Settings.BlockIPv6 {
+				v6Note = "IPv6-Bypass"
+			}
+			m.Logf("Applied nftables TProxy rules (port %d, mark 0x%x, QUIC UDP/443 blocked, %s)",
+				d.Settings.TProxyPort, d.Settings.FWMark, v6Note)
 		}
 	}
 
@@ -683,10 +692,15 @@ func (m *XrayManager) runTProxyScriptWithTimeout(s AppSettings, action string, t
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	blockV6 := 0
+	if s.BlockIPv6 {
+		blockV6 = 1
+	}
 	cmd := exec.CommandContext(ctx, "/bin/sh", scriptPath, action)
 	cmd.Env = append(os.Environ(),
 		fmt.Sprintf("TPROXY_PORT=%d", s.TProxyPort),
 		fmt.Sprintf("XRAY_MARK=%d", s.FWMark),
+		fmt.Sprintf("BLOCK_IPV6=%d", blockV6),
 	)
 	out, err := cmd.CombinedOutput()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -715,7 +729,7 @@ func lastLineOf(s string) string {
 }
 
 // ============================================================================
-// TCP Ping & Real HTTP 204 Tunnel Delay Tester
+// TCP Ping, Batch Real HTTP 204 Tunnel Tester & Fastest Server Selector
 // ============================================================================
 
 // PingNodeTCP measures raw TCP handshake RTT in milliseconds (returns -1 on timeout/refusal).
@@ -778,6 +792,55 @@ func PingNodesBatch(ctx context.Context, nodes []Node) map[string]int {
 	return results
 }
 
+func allocateLocalTCPPorts(n int) ([]int, error) {
+	if n <= 0 {
+		return nil, nil
+	}
+	listeners := make([]net.Listener, 0, n)
+	ports := make([]int, 0, n)
+	for i := 0; i < n; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			for _, l := range listeners {
+				_ = l.Close()
+			}
+			return nil, fmt.Errorf("allocate local test port: %w", err)
+		}
+		listeners = append(listeners, ln)
+		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
+	}
+	for _, l := range listeners {
+		_ = l.Close()
+	}
+	return ports, nil
+}
+
+// PickFastestNode returns a copy of the fastest verified server from nodes.
+// It prioritizes positive RealLatencyMs (HTTP 204), and only falls back to positive
+// LatencyMs (TCP Ping) when requireReal204 is false.
+func PickFastestNode(nodes []Node, requireReal204 bool) *Node {
+	var bestReal *Node
+	for i := range nodes {
+		ms := nodes[i].RealLatencyMs
+		if ms > 0 && (bestReal == nil || ms < bestReal.RealLatencyMs) {
+			cp := nodes[i]
+			bestReal = &cp
+		}
+	}
+	if bestReal != nil || requireReal204 {
+		return bestReal
+	}
+	var bestTCP *Node
+	for i := range nodes {
+		ms := nodes[i].LatencyMs
+		if ms > 0 && (bestTCP == nil || ms < bestTCP.LatencyMs) {
+			cp := nodes[i]
+			bestTCP = &cp
+		}
+	}
+	return bestTCP
+}
+
 // TestNodeRealHTTPDelay verifies whether a proxy tunnel genuinely passes internet HTTP traffic
 // by fetching http://cp.cloudflare.com/generate_204 through xray-core.
 //
@@ -792,17 +855,20 @@ func (m *XrayManager) TestNodeRealHTTPDelay(ctx context.Context, d AppData, targ
 	m.realPingMu.Lock()
 	defer m.realPingMu.Unlock()
 
+	return m.testSingleNodeRealHTTPDelayLocked(ctx, d, target, testURL)
+}
+
+func (m *XrayManager) testSingleNodeRealHTTPDelayLocked(ctx context.Context, d AppData, target Node, testURL string) (int, error) {
 	binPath, err := exec.LookPath(d.Settings.XrayBin)
 	if err != nil {
 		return -1, fmt.Errorf("xray binary not found at %q", d.Settings.XrayBin)
 	}
 
-	freeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	ports, err := allocateLocalTCPPorts(1)
 	if err != nil {
-		return -1, fmt.Errorf("allocate local test port: %w", err)
+		return -1, err
 	}
-	testPort := freeLn.Addr().(*net.TCPAddr).Port
-	_ = freeLn.Close()
+	testPort := ports[0]
 
 	_, xrayMajor := DetectXrayVersion(binPath)
 	cfgBytes, err := GenerateEphemeralTestConfig(d.Settings, target, testPort, xrayMajor)
@@ -874,6 +940,193 @@ func (m *XrayManager) TestNodeRealHTTPDelay(ctx context.Context, d AppData, targ
 	}
 
 	return measureHTTPDelayViaProxy(runCtx, proxyAddr, false, testURL, 8*time.Second)
+}
+
+// TestNodesBatchRealHTTPDelay benchmarks multiple nodes via Real HTTP 204 in low-RAM chunks
+// (max 10 nodes per ephemeral xray-core process, GOGC=20, GOMEMLIMIT=24MiB, 4 concurrent HTTP workers).
+// If a multi-node config is rejected due to one incompatible node, it transparently falls back
+// to per-node testing for that chunk so all valid servers are accurately measured.
+func (m *XrayManager) TestNodesBatchRealHTTPDelay(ctx context.Context, d AppData, targets []Node, testURL string) (map[string]int, error) {
+	if strings.TrimSpace(testURL) == "" {
+		testURL = DefaultRealPingURL
+	}
+	results := make(map[string]int, len(targets))
+	for _, n := range targets {
+		results[n.ID] = -1
+	}
+	if len(targets) == 0 {
+		return results, nil
+	}
+
+	if _, err := exec.LookPath(d.Settings.XrayBin); err != nil {
+		return results, fmt.Errorf("xray binary not found at %q", d.Settings.XrayBin)
+	}
+
+	const chunkSize = 10
+	for start := 0; start < len(targets); start += chunkSize {
+		if ctx.Err() != nil {
+			break
+		}
+		end := start + chunkSize
+		if end > len(targets) {
+			end = len(targets)
+		}
+		chunk := targets[start:end]
+
+		chunkRes := m.testChunkRealHTTPDelay(ctx, d, chunk, testURL)
+		for id, ms := range chunkRes {
+			results[id] = ms
+		}
+	}
+	return results, nil
+}
+
+func (m *XrayManager) testChunkRealHTTPDelay(ctx context.Context, d AppData, chunk []Node, testURL string) map[string]int {
+	m.realPingMu.Lock()
+	defer m.realPingMu.Unlock()
+
+	out := make(map[string]int, len(chunk))
+	for _, n := range chunk {
+		out[n.ID] = -1
+	}
+	if len(chunk) == 0 || ctx.Err() != nil {
+		return out
+	}
+	if len(chunk) == 1 {
+		if ms, err := m.testSingleNodeRealHTTPDelayLocked(ctx, d, chunk[0], testURL); err == nil && ms > 0 {
+			out[chunk[0].ID] = ms
+		}
+		return out
+	}
+
+	binPath, err := exec.LookPath(d.Settings.XrayBin)
+	if err != nil {
+		return out
+	}
+	ports, err := allocateLocalTCPPorts(len(chunk))
+	if err != nil {
+		return out
+	}
+
+	_, xrayMajor := DetectXrayVersion(binPath)
+	cfgBytes, err := GenerateEphemeralBatchTestConfig(d.Settings, chunk, ports, xrayMajor)
+	if err != nil {
+		for _, n := range chunk {
+			if ctx.Err() != nil {
+				break
+			}
+			if ms, sErr := m.testSingleNodeRealHTTPDelayLocked(ctx, d, n, testURL); sErr == nil && ms > 0 {
+				out[n.ID] = ms
+			}
+		}
+		return out
+	}
+
+	tmpDir := filepath.Dir(d.Settings.XrayConfPath)
+	if tmpDir == "" || tmpDir == "." {
+		tmpDir = "/tmp/eshopvpn"
+	}
+	if err := os.MkdirAll(tmpDir, 0700); err != nil {
+		return out
+	}
+	tmpConf := filepath.Join(tmpDir, fmt.Sprintf("realping-batch-%d.json", ports[0]))
+	if err := os.WriteFile(tmpConf, cfgBytes, 0600); err != nil {
+		return out
+	}
+	defer os.Remove(tmpConf)
+
+	chunkTimeout := 18 * time.Second
+	runCtx, runCancel := context.WithTimeout(ctx, chunkTimeout)
+	defer runCancel()
+
+	cmd := exec.CommandContext(runCtx, binPath, "run", "-c", tmpConf)
+	cmd.Env = buildXrayEnv("20", "24MiB")
+
+	if err := cmd.Start(); err != nil {
+		return out
+	}
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- cmd.Wait()
+	}()
+	cleanupProc := func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		select {
+		case <-doneCh:
+		case <-time.After(1 * time.Second):
+		}
+	}
+
+	firstAddr := fmt.Sprintf("127.0.0.1:%d", ports[0])
+	readyDeadline := time.Now().Add(2500 * time.Millisecond)
+	ready := false
+	exitedEarly := false
+	for time.Now().Before(readyDeadline) {
+		select {
+		case <-doneCh:
+			exitedEarly = true
+		default:
+		}
+		if exitedEarly {
+			break
+		}
+		c, dErr := net.DialTimeout("tcp", firstAddr, 100*time.Millisecond)
+		if dErr == nil {
+			_ = c.Close()
+			ready = true
+			break
+		}
+		time.Sleep(35 * time.Millisecond)
+	}
+
+	if !ready {
+		cleanupProc()
+		// Fallback to isolated per-node checks if one bad node caused batch startup exit
+		if exitedEarly {
+			for _, n := range chunk {
+				if ctx.Err() != nil {
+					break
+				}
+				if ms, sErr := m.testSingleNodeRealHTTPDelayLocked(ctx, d, n, testURL); sErr == nil && ms > 0 {
+					out[n.ID] = ms
+				}
+			}
+		}
+		return out
+	}
+
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, 4)
+	)
+	for i := range chunk {
+		idx := i
+		node := chunk[idx]
+		proxyAddr := fmt.Sprintf("127.0.0.1:%d", ports[idx])
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-runCtx.Done():
+				return
+			}
+			ms, mErr := measureHTTPDelayViaProxy(runCtx, proxyAddr, false, testURL, 6500*time.Millisecond)
+			if mErr != nil || ms <= 0 {
+				ms = -1
+			}
+			mu.Lock()
+			out[node.ID] = ms
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	cleanupProc()
+	return out
 }
 
 // measureHTTPDelayViaProxy sends an HTTP GET (e.g. http://cp.cloudflare.com/generate_204)
