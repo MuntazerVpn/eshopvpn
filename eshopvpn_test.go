@@ -1355,4 +1355,140 @@ func TestIPv6LeakProtectionAssetsAndSettings(t *testing.T) {
 	}
 }
 
+func TestOpenWrt25CompatibilityHardening(t *testing.T) {
+	// 1. Verify tproxy.sh places all local/loopback/LAN/management bypasses strictly BEFORE QUIC drop, socket transparent, and tproxy rules
+	tpBytes, err := os.ReadFile("scripts/tproxy.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := string(tpBytes)
+
+	preroutingStart := strings.Index(tp, "chain prerouting {")
+	if preroutingStart < 0 {
+		t.Fatalf("chain prerouting not found in scripts/tproxy.sh")
+	}
+	preroutingBlock := tp[preroutingStart:]
+	if endIdx := strings.Index(preroutingBlock, "$FORWARD_CHAIN"); endIdx > 0 {
+		preroutingBlock = preroutingBlock[:endIdx]
+	}
+
+	firstInterceptIdx := len(preroutingBlock)
+	for _, interceptToken := range []string{
+		"udp dport 443 drop",
+		"socket transparent 1",
+		"tproxy ip to 127.0.0.1:",
+	} {
+		idx := strings.Index(preroutingBlock, interceptToken)
+		if idx < 0 {
+			t.Fatalf("missing %q in chain prerouting", interceptToken)
+		}
+		if idx < firstInterceptIdx {
+			firstInterceptIdx = idx
+		}
+	}
+
+	for _, topBypassToken := range []string{
+		"meta mark $XRAY_MARK return",
+		"ip daddr 127.0.0.0/8 return",
+		"ip6 daddr ::1/128 return",
+		"ip daddr @local_addr_v4 tcp dport { $MGMT_PORTS } return",
+		"ip daddr @local_addr_v4 return",
+		"ip6 daddr @local_addr_v6 return",
+		"$FIB_PREROUTING_RULES",
+		"ip daddr @reserved_v4 return",
+		"ip6 daddr @reserved_v6 return",
+	} {
+		bIdx := strings.Index(preroutingBlock, topBypassToken)
+		if bIdx < 0 {
+			t.Fatalf("missing top-of-chain bypass %q in chain prerouting", topBypassToken)
+		}
+		if bIdx >= firstInterceptIdx {
+			t.Fatalf("bypass %q (pos %d) must appear strictly BEFORE any drop/mark/tproxy rule (pos %d)",
+				topBypassToken, bIdx, firstInterceptIdx)
+		}
+	}
+
+	if !strings.Contains(tp, `MGMT_PORTS="22, 80, 443, 2017"`) {
+		t.Fatalf("scripts/tproxy.sh must explicitly define management ports 22, 80, 443, 2017")
+	}
+	if strings.Contains(preroutingBlock, "meta l4proto { tcp, udp } socket transparent 1") {
+		t.Fatalf("socket transparent shortcut must apply to TCP only so write-only UDP reply sockets never swallow DNS")
+	}
+	if !strings.Contains(preroutingBlock, "meta l4proto tcp socket transparent 1") {
+		t.Fatalf("expected TCP-only socket transparent rule in chain prerouting")
+	}
+
+	// 2. Verify FWMark collision prevention (FWMark=1 must sanitize back to 255 to prevent routing loops)
+	s := DefaultSettings()
+	s.FWMark = 1
+	sanitizeSettings(&s)
+	if s.FWMark != 255 {
+		t.Fatalf("expected FWMark=1 to be sanitized to 255 to avoid colliding with kernel TProxy FWMARK=1, got %d", s.FWMark)
+	}
+
+	// 3. Verify LuCI ACL & Menu schema strictness for OpenWrt 25 rpcd
+	aclRaw, err := os.ReadFile("luci/luci-app-eshopvpn.acl.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var aclDoc map[string]struct {
+		Description string `json:"description"`
+		Read        struct {
+			File map[string][]string `json:"file"`
+			Ubus map[string][]string `json:"ubus"`
+			UCI  []string            `json:"uci"`
+		} `json:"read"`
+		Write struct {
+			File map[string][]string `json:"file"`
+			Ubus map[string][]string `json:"ubus"`
+			UCI  []string            `json:"uci"`
+		} `json:"write"`
+	}
+	if err := json.Unmarshal(aclRaw, &aclDoc); err != nil {
+		t.Fatalf("unmarshal luci-app-eshopvpn.acl.json: %v", err)
+	}
+	aclEntry, ok := aclDoc["luci-app-eshopvpn"]
+	if !ok {
+		t.Fatalf("missing luci-app-eshopvpn root key in ACL JSON")
+	}
+	for path, perms := range aclEntry.Read.File {
+		if strings.Contains(path, "*") {
+			t.Fatalf("wildcard path %q forbidden in OpenWrt 25 read ACL", path)
+		}
+		for _, p := range perms {
+			if p == "exec" {
+				t.Fatalf("exec grant on %q must not appear in read ACL scope", path)
+			}
+		}
+	}
+
+	// 4. Verify install.sh has /overlay flash space check, JSON validation, and LuCI cache clearing
+	instRaw, err := os.ReadFile("install.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := string(instRaw)
+	for _, token := range []string{
+		"validate_json_file",
+		"check_flash_space",
+		"/overlay",
+		"/tmp/luci-indexcache*",
+		"/tmp/luci-modulecache/",
+		"/etc/init.d/uhttpd",
+	} {
+		if !strings.Contains(inst, token) {
+			t.Fatalf("install.sh missing OpenWrt 25 safeguard %q", token)
+		}
+	}
+
+	// 5. Verify XrayManager.CanAutoStart rejects missing binary or missing active node
+	mgr := NewXrayManager()
+	emptyData := AppData{Settings: DefaultSettings()}
+	emptyData.Settings.XrayBin = "/nonexistent/xray-binary-check"
+	if err := mgr.CanAutoStart(emptyData); err == nil {
+		t.Fatalf("expected CanAutoStart to fail when xray binary does not exist")
+	}
+}
+
+
 

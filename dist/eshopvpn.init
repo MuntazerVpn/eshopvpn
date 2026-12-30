@@ -22,14 +22,16 @@ TPROXY_SCRIPT="${DATA_DIR}/tproxy.sh"
 RUNTIME_DIR="/tmp/eshopvpn"
 XRAY_CONF="${RUNTIME_DIR}/xray-config.json"
 PORT_FILE="/tmp/eshopvpn.port"
+BOOT_MODE=0
 
 cleanup_runtime() {
-	# 1. Tear down nftables TProxy rules so LAN clients never lose internet
+	# 1. Tear down nftables TProxy rules immediately so LAN & LuCI traffic never stalls
 	if [ -x "$TPROXY_SCRIPT" ]; then
 		"$TPROXY_SCRIPT" stop >/dev/null 2>&1 || true
 	fi
 
-	# 2. Terminate any stray xray-core process using eshopvpn's runtime config
+	# 2. Terminate any stray xray-core process using eshopvpn's runtime config (sleep only if one was signaled)
+	found_xray=0
 	for pid_dir in /proc/[0-9]*; do
 		[ -r "${pid_dir}/cmdline" ] || continue
 		pid="${pid_dir#/proc/}"
@@ -37,33 +39,61 @@ cleanup_runtime() {
 		cmdline="$(tr '\000' ' ' < "${pid_dir}/cmdline" 2>/dev/null || true)"
 		case "$cmdline" in
 			*xray*"$XRAY_CONF"*)
-				kill -TERM "$pid" 2>/dev/null || true
+				kill -TERM "$pid" 2>/dev/null && found_xray=1 || true
 				;;
 		esac
 	done
 
-	sleep 1 2>/dev/null || true
-
-	for pid_dir in /proc/[0-9]*; do
-		[ -r "${pid_dir}/cmdline" ] || continue
-		pid="${pid_dir#/proc/}"
-		[ "$pid" = "$$" ] && continue
-		cmdline="$(tr '\000' ' ' < "${pid_dir}/cmdline" 2>/dev/null || true)"
-		case "$cmdline" in
-			*xray*"$XRAY_CONF"*)
-				kill -KILL "$pid" 2>/dev/null || true
-				;;
-		esac
-	done
+	if [ "$found_xray" -eq 1 ]; then
+		sleep 1 2>/dev/null || true
+		for pid_dir in /proc/[0-9]*; do
+			[ -r "${pid_dir}/cmdline" ] || continue
+			pid="${pid_dir#/proc/}"
+			[ "$pid" = "$$" ] && continue
+			cmdline="$(tr '\000' ' ' < "${pid_dir}/cmdline" 2>/dev/null || true)"
+			case "$cmdline" in
+				*xray*"$XRAY_CONF"*)
+					kill -KILL "$pid" 2>/dev/null || true
+					;;
+			esac
+		done
+	fi
 
 	# 3. Remove active port file
 	rm -f "$PORT_FILE" 2>/dev/null || true
 }
 
+is_xray_and_config_ready() {
+	if ! command -v xray >/dev/null 2>&1 && [ ! -x /usr/bin/xray ]; then
+		logger -t eshopvpn "WARN: xray-core binary not found; skipping tunnel auto-start to protect router networking"
+		return 1
+	fi
+	if [ ! -s "$DATA_FILE" ]; then
+		return 1
+	fi
+	if command -v jsonfilter >/dev/null 2>&1; then
+		active_id="$(jsonfilter -i "$DATA_FILE" -e '@.active_node_id' 2>/dev/null || true)"
+		if [ -z "$active_id" ]; then
+			return 1
+		fi
+		xray_bin_cfg="$(jsonfilter -i "$DATA_FILE" -e '@.settings.xray_bin' 2>/dev/null || true)"
+		if [ -n "$xray_bin_cfg" ] && ! command -v "$xray_bin_cfg" >/dev/null 2>&1 && [ ! -x "$xray_bin_cfg" ]; then
+			logger -t eshopvpn "WARN: configured xray binary '$xray_bin_cfg' not executable; skipping tunnel auto-start"
+			return 1
+		fi
+	fi
+	return 0
+}
+
+boot() {
+	BOOT_MODE=1
+	rc_procd start_service "$@"
+}
+
 start_service() {
 	config_load eshopvpn
 
-	local enabled port
+	local enabled port skip_autostart boot_delay
 	config_get_bool enabled config enabled 1
 	config_get port config port 2017
 
@@ -88,12 +118,28 @@ start_service() {
 
 	[ -x "$PROG" ] || {
 		logger -t eshopvpn "ERROR: binary $PROG not found or not executable"
+		cleanup_runtime
 		return 1
 	}
+
+	# Always clear any leftover TProxy rules before daemon startup so broken rules never persist
+	if [ -x "$TPROXY_SCRIPT" ]; then
+		"$TPROXY_SCRIPT" stop >/dev/null 2>&1 || true
+	fi
 
 	mkdir -p "$DATA_DIR" "$RUNTIME_DIR"
 	chmod 700 "$DATA_DIR" "$RUNTIME_DIR"
 	[ -f "$TPROXY_SCRIPT" ] && chmod +x "$TPROXY_SCRIPT"
+
+	skip_autostart=0
+	if ! is_xray_and_config_ready; then
+		skip_autostart=1
+	fi
+
+	boot_delay=0
+	if [ "${BOOT_MODE:-0}" -eq 1 ]; then
+		boot_delay=3
+	fi
 
 	procd_open_instance "eshopvpn"
 	procd_set_param command "$PROG" \
@@ -104,7 +150,11 @@ start_service() {
 
 	# Extreme Low-RAM Go GC limits for eshopvpn Web UI (<64MB free RAM routers)
 	# Note: eshopvpn automatically spawns xray-core with GOGC=20 and GOMEMLIMIT=30MiB.
-	procd_set_param env GOGC=20 GOMEMLIMIT=15MiB
+	procd_set_param env \
+		GOGC=20 \
+		GOMEMLIMIT=15MiB \
+		ESHOPVPN_SKIP_AUTOSTART="$skip_autostart" \
+		ESHOPVPN_BOOT_DELAY="$boot_delay"
 
 	# Raise file descriptor ceiling for high-concurrency LAN TCP/UDP TProxy sockets
 	procd_set_param limits nofile="65535 65535"

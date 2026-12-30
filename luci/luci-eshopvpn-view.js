@@ -42,6 +42,11 @@ function getServiceStatus() {
 			running: isRunning,
 			activePort: activePort
 		};
+	}).catch(function() {
+		return {
+			running: false,
+			activePort: ''
+		};
 	});
 }
 
@@ -69,6 +74,7 @@ function renderStatusBanner(st, configuredPort) {
 	var btnAttrs = {
 		'class': 'btn cbi-button cbi-button-apply',
 		'style': 'font-weight:700;padding:7px 16px;',
+		'type': 'button',
 		'click': function() {
 			if (st.running) {
 				window.open(panelURL, '_blank', 'noopener,noreferrer');
@@ -100,23 +106,30 @@ function renderStatusBanner(st, configuredPort) {
 	]);
 }
 
+function updateStatusDOM(st) {
+	var cfgPort = uci.get('eshopvpn', 'config', 'port') || '2017';
+	var hostEl = document.getElementById('eshopvpn_status_host');
+	if (hostEl) {
+		L.dom.content(hostEl, renderStatusBanner(st, cfgPort));
+	}
+	var noteEl = document.getElementById('eshopvpn_active_port_note');
+	if (noteEl) {
+		noteEl.textContent = (st.running && st.activePort)
+			? (st.activePort + ' (' + _('Running') + ')')
+			: (st.activePort ? (st.activePort + ' (' + _('Running') + ')') : _('Not running'));
+	}
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([
-			uci.load('eshopvpn'),
+			L.resolveDefault(uci.load('eshopvpn'), null),
 			getServiceStatus()
 		]);
 	},
 
 	render: function(data) {
-		var initialStatus = data[1] || { running: false, activePort: '' };
-
-		if (!uci.get('eshopvpn', 'config')) {
-			uci.add('eshopvpn', 'eshopvpn', 'config');
-			uci.set('eshopvpn', 'config', 'enabled', '1');
-			uci.set('eshopvpn', 'config', 'port', '2017');
-		}
-
+		var initialStatus = (data && data[1]) ? data[1] : { running: false, activePort: '' };
 		var configuredPort = uci.get('eshopvpn', 'config', 'port') || '2017';
 		var m, s, o;
 
@@ -161,18 +174,8 @@ return view.extend({
 
 		poll.add(function() {
 			return getServiceStatus().then(function(st) {
-				var cfgPort = uci.get('eshopvpn', 'config', 'port') || '2017';
-				var hostEl = document.getElementById('eshopvpn_status_host');
-				if (hostEl) {
-					L.dom.content(hostEl, renderStatusBanner(st, cfgPort));
-				}
-				var noteEl = document.getElementById('eshopvpn_active_port_note');
-				if (noteEl) {
-					noteEl.textContent = st.activePort
-						? (st.activePort + ' (' + _('Running') + ')')
-						: _('Not running');
-				}
-			});
+				updateStatusDOM(st);
+			}).catch(function() {});
 		}, 3);
 
 		return m.render();
@@ -180,24 +183,13 @@ return view.extend({
 
 	handleSaveApply: function(ev, mode) {
 		return this.handleSave(ev).then(function() {
-			ui.changes.apply(mode == '0');
-			window.setTimeout(function() {
-				L.resolveDefault(fs.exec('/etc/init.d/eshopvpn', ['restart']), null).then(function() {
-					return getServiceStatus();
-				}).then(function(st) {
-					var cfgPort = uci.get('eshopvpn', 'config', 'port') || '2017';
-					var hostEl = document.getElementById('eshopvpn_status_host');
-					if (hostEl) {
-						L.dom.content(hostEl, renderStatusBanner(st, cfgPort));
-					}
-					var noteEl = document.getElementById('eshopvpn_active_port_note');
-					if (noteEl) {
-						noteEl.textContent = st.activePort
-							? (st.activePort + ' (' + _('Running') + ')')
-							: _('Not running');
-					}
-				});
-			}, 1100);
-		});
+			return Promise.resolve(ui.changes.apply(mode == '0'));
+		}).then(function() {
+			return L.resolveDefault(fs.exec('/etc/init.d/eshopvpn', ['reload']), null);
+		}).then(function() {
+			return getServiceStatus();
+		}).then(function(st) {
+			updateStatusDOM(st);
+		}).catch(function() {});
 	}
 });

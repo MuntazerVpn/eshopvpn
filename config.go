@@ -317,7 +317,7 @@ func sanitizeSettings(s *AppSettings) {
 	if s.TProxyPort <= 0 || s.TProxyPort > 65535 {
 		s.TProxyPort = def.TProxyPort
 	}
-	if s.FWMark <= 0 || s.FWMark > 65535 {
+	if s.FWMark <= 0 || s.FWMark > 65535 || s.FWMark == 1 {
 		s.FWMark = def.FWMark
 	}
 	switch strings.ToLower(strings.TrimSpace(s.LogLevel)) {

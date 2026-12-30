@@ -197,14 +197,38 @@ func main() {
 		xrayMgr.Logf("eshopvpn initialized on http://%s (port file: %s)", boundAddr, *portFileFlag)
 	}
 
-	if snap.Settings.AutoStart && snap.ActiveNodeID != "" && len(snap.Nodes) > 0 {
-		if err := xrayMgr.Start(snap); err != nil {
-			log.Printf("[eshopvpn] auto-start skipped/failed: %v", err)
-		}
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	if os.Getenv("ESHOPVPN_SKIP_AUTOSTART") != "1" && snap.Settings.AutoStart && snap.ActiveNodeID != "" && len(snap.Nodes) > 0 {
+		bootDelaySec, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("ESHOPVPN_BOOT_DELAY")))
+		if bootDelaySec < 0 {
+			bootDelaySec = 0
+		} else if bootDelaySec > 30 {
+			bootDelaySec = 30
+		}
+		go func(delaySec int) {
+			if delaySec > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Duration(delaySec) * time.Second):
+				}
+			}
+			curSnap := store.Snapshot()
+			if !curSnap.Settings.AutoStart {
+				return
+			}
+			if err := xrayMgr.CanAutoStart(curSnap); err != nil {
+				log.Printf("[eshopvpn] auto-start skipped (not ready): %v", err)
+				xrayMgr.Logf("Auto-start skipped: %v", err)
+				return
+			}
+			if err := xrayMgr.Start(curSnap); err != nil {
+				log.Printf("[eshopvpn] auto-start skipped/failed: %v", err)
+			}
+		}(bootDelaySec)
+	}
 
 	go srv.subscriptionSchedulerLoop(ctx)
 	go srv.failoverWatchdogLoop(ctx)

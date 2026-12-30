@@ -321,6 +321,21 @@ func (m *XrayManager) IsRunning() bool {
 	return m.cmd != nil && m.cmd.Process != nil && !m.stopping && isPIDAlive(m.cmd.Process.Pid)
 }
 
+// CanAutoStart verifies that the xray-core binary exists and a valid active node is configured
+// before attempting automatic startup on boot/init.
+func (m *XrayManager) CanAutoStart(d AppData) error {
+	if strings.TrimSpace(d.Settings.XrayBin) == "" {
+		return errors.New("xray_bin path is empty")
+	}
+	if _, err := exec.LookPath(d.Settings.XrayBin); err != nil {
+		return fmt.Errorf("xray binary %q not ready: %w", d.Settings.XrayBin, err)
+	}
+	if _, err := GetActiveNode(d); err != nil {
+		return err
+	}
+	return nil
+}
+
 // Start serializes lifecycle transitions and launches xray-core + nftables TProxy.
 func (m *XrayManager) Start(d AppData) error {
 	m.opMu.Lock()
@@ -472,6 +487,12 @@ func (m *XrayManager) startLocked(d AppData) error {
 	}
 
 	pid := cmd.Process.Pid
+	if !isPIDAlive(pid) {
+		errMsg := "xray-core process is not alive; skipping nftables TProxy setup"
+		m.setLastError(errMsg)
+		m.Logf("ERROR: %s", errMsg)
+		return errors.New(errMsg)
+	}
 
 	if d.Settings.EnableTProxy {
 		if tpErr := m.runTProxyScriptWithTimeout(d.Settings, "start", 8*time.Second); tpErr != nil {
