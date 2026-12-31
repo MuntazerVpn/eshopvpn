@@ -150,34 +150,6 @@ collect_local_v6_elements() {
 	'
 }
 
-# Detect WAN egress interfaces so incoming WAN reply traffic is never intercepted in prerouting
-# even if kmod-nft-fib is absent and the WAN IP renews via PPPoE/DHCP before hotplug fires.
-collect_wan_ifaces() {
-	{
-		ip -4 route show default 2>/dev/null
-		ip -6 route show default 2>/dev/null
-		if command -v uci >/dev/null 2>&1; then
-			for wsec in wan wan6 wwan modem; do
-				wdev="$(uci -q get "network.${wsec}.device" 2>/dev/null || uci -q get "network.${wsec}.ifname" 2>/dev/null || true)"
-				[ -n "$wdev" ] && echo "dev $wdev"
-			done
-		fi
-	} | awk '
-	{
-		for (i = 1; i <= NF; i++) {
-			if ($i == "dev" && (i + 1) <= NF) {
-				iface = $(i + 1)
-				if (iface ~ /^[a-zA-Z0-9_.:-]+$/ && iface != "lo" && iface != "br-lan" && !(iface in seen)) {
-					seen[iface] = 1
-					out = (out == "" ? "\"" iface "\"" : out ", \"" iface "\"")
-				}
-			}
-		}
-	}
-	END { print out }
-	'
-}
-
 # Detect LAN interfaces to strictly scope TProxy interception when kmod-nft-fib is absent (use_fib=0).
 collect_lan_ifaces() {
 	{
@@ -193,6 +165,45 @@ collect_lan_ifaces() {
 		if ($1 != "lo" && !($1 in seen)) {
 			seen[$1] = 1
 			out = (out == "" ? "\"" $1 "\"" : out ", \"" $1 "\"")
+		}
+	}
+	END { print out }
+	'
+}
+
+# Detect dedicated WAN egress interfaces (excluding any LAN interface so one-arm / side-router setups stay intact)
+# used as an additional safeguard when kmod-nft-fib is absent (use_fib=0).
+collect_wan_ifaces() {
+	lan_csv="${1:-}"
+	{
+		ip -4 route show default 2>/dev/null
+		ip -6 route show default 2>/dev/null
+		if command -v uci >/dev/null 2>&1; then
+			for wsec in wan wan6 wwan modem; do
+				wdev="$(uci -q get "network.${wsec}.device" 2>/dev/null || uci -q get "network.${wsec}.ifname" 2>/dev/null || true)"
+				[ -n "$wdev" ] && echo "dev $wdev"
+			done
+		fi
+	} | awk -v lan_raw="$lan_csv" '
+	BEGIN {
+		gsub(/"/, "", lan_raw)
+		gsub(/ /, "", lan_raw)
+		n = split(lan_raw, arr, ",")
+		for (k = 1; k <= n; k++) {
+			if (arr[k] != "") is_lan[arr[k]] = 1
+		}
+		is_lan["br-lan"] = 1
+		is_lan["lo"] = 1
+	}
+	{
+		for (i = 1; i <= NF; i++) {
+			if ($i == "dev" && (i + 1) <= NF) {
+				iface = $(i + 1)
+				if (iface ~ /^[a-zA-Z0-9_.:-]+$/ && !(iface in is_lan) && !(iface in seen)) {
+					seen[iface] = 1
+					out = (out == "" ? "\"" iface "\"" : out ", \"" iface "\"")
+				}
+			}
 		}
 	}
 	END { print out }
@@ -261,10 +272,6 @@ apply_nft_ruleset() {
 	FIB_OUTPUT_RULE=""
 	IFACE_FALLBACK_RULES=""
 
-	if [ -n "$WAN_IFACE_ELEMENTS" ]; then
-		IFACE_FALLBACK_RULES="iifname { $WAN_IFACE_ELEMENTS } return"
-	fi
-
 	if [ "$use_fib" = "1" ]; then
 		FIB_PREROUTING_RULES="
 		fib daddr type local tcp dport { $MGMT_PORTS } return
@@ -275,8 +282,11 @@ apply_nft_ruleset() {
 		FIB_FORWARD_RULE="fib daddr type { local, broadcast, multicast, anycast } return"
 		FIB_OUTPUT_RULE="fib daddr type { local, broadcast, multicast, anycast } return"
 	else
-		# When kmod-nft-fib is absent, strictly restrict interception to LAN interfaces (plus marked lo)
-		# so WAN reply packets after a PPPoE/DHCP IP change can never loop into TProxy.
+		# When kmod-nft-fib is absent, bypass dedicated WAN ingress interfaces and restrict interception
+		# to LAN interfaces (plus marked lo) so WAN reply packets after PPPoE/DHCP renewal never loop.
+		if [ -n "$WAN_IFACE_ELEMENTS" ]; then
+			IFACE_FALLBACK_RULES="iifname { $WAN_IFACE_ELEMENTS } return"
+		fi
 		if [ -n "$LAN_IFACE_ELEMENTS" ]; then
 			IFACE_FALLBACK_RULES="${IFACE_FALLBACK_RULES}
 		iifname != { \"lo\", $LAN_IFACE_ELEMENTS } return"
@@ -457,8 +467,8 @@ start_tproxy() {
 	[ -z "$LOCAL_V4_ELEMENTS" ] && LOCAL_V4_ELEMENTS="127.0.0.1"
 	LOCAL_V6_ELEMENTS="$(collect_local_v6_elements)"
 	[ -z "$LOCAL_V6_ELEMENTS" ] && LOCAL_V6_ELEMENTS="::1"
-	WAN_IFACE_ELEMENTS="$(collect_wan_ifaces)"
 	LAN_IFACE_ELEMENTS="$(collect_lan_ifaces)"
+	WAN_IFACE_ELEMENTS="$(collect_wan_ifaces "$LAN_IFACE_ELEMENTS")"
 
 	# 1. Policy routing (priority > 0 after `lookup local`) so marked packets deliver locally to Xray dokodemo-door
 	if ! add_policy_rule_v4; then

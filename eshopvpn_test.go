@@ -1523,6 +1523,11 @@ func TestOpenWrt25CompatibilityHardening(t *testing.T) {
 	}
 	inst := string(instRaw)
 	for _, token := range []string{
+		"detect_openwrt_version",
+		"create_rollback_snapshot",
+		"rollback_on_failure",
+		"restore_backed_up_system_configs",
+		"PREFLIGHT_REQ_KB=46080",
 		"validate_json_file",
 		"check_flash_space",
 		"verify_mandatory_deps",

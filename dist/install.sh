@@ -1,13 +1,14 @@
 #!/bin/sh
 # ==============================================================================
-# eshopvpn Universal OpenWrt Installer (OpenWrt 22.03 / 23.05 / 24.10 / 25.x)
-# Supports both `apk` (OpenWrt 25+) and `opkg`, Flash Space Guard, UCI + LuCI
+# eshopvpn Universal OpenWrt Installer (OpenWrt 22.03 / 23.05 / 24.10 / 25.12+)
+# Supports both `apk` (OpenWrt 25+) and `opkg`, Flash Space Guard, Backup &
+# Automatic Rollback, UCI + LuCI Integration
 # Developer: @aass554411 (https://t.me/aass554411)
 # Channel:   https://t.me/eshop_2
 #
 # Usage on OpenWrt router:
 #   sh install.sh              # Install / Upgrade eshopvpn + LuCI app
-#   sh install.sh --uninstall  # Stop and cleanly remove eshopvpn + LuCI app
+#   sh install.sh --uninstall  # Stop, remove eshopvpn + LuCI, and restore configs
 #
 # Optional remote download URL override:
 #   ESHOPVPN_BASE_URL="https://example.com/releases/latest" sh install.sh
@@ -19,6 +20,7 @@ BIN_DEST="/usr/bin/eshopvpn"
 INIT_DEST="/etc/init.d/eshopvpn"
 UCI_DEST="/etc/config/eshopvpn"
 CONF_DIR="/etc/eshopvpn"
+BACKUP_DIR="${CONF_DIR}/backup"
 TPROXY_DEST="${CONF_DIR}/tproxy.sh"
 HOTPLUG_DEST="/etc/hotplug.d/iface/99-eshopvpn"
 PORT_FILE="/tmp/eshopvpn.port"
@@ -28,17 +30,150 @@ LUCI_ACL_DEST="/usr/share/rpcd/acl.d/luci-app-eshopvpn.json"
 LUCI_VIEW_DIR="/www/luci-static/resources/view/eshopvpn"
 LUCI_VIEW_DEST="${LUCI_VIEW_DIR}/index.js"
 
-# Minimum free space required on /overlay (in KiB) before installing (~10 MiB default: ~7.5 MiB binary + >2 MiB safety buffer)
-MIN_OVERLAY_FREE_KB="${ESHOPVPN_MIN_FREE_KB:-10240}"
-SAFETY_HEADROOM_KB=2048
+# Minimum free space required on /overlay when xray-core is already installed (~12 MiB: ~7.5 MiB binary + >=4 MiB JFFS2 GC reserve)
+MIN_OVERLAY_FREE_KB="${ESHOPVPN_MIN_FREE_KB:-12288}"
+# Keep >= 4 MiB (>= 5x 64K/128K JFFS2 eraseblocks) free after installation so jffs2_gcd_mtd never deadlocks
+SAFETY_HEADROOM_KB=4096
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 STAGE_DIR="/tmp/eshopvpn-stage.$$"
+ROLLBACK_DIR="/tmp/eshopvpn-rollback.$$"
+ROLLBACK_ARMED=0
+INSTALL_COMMITTED=0
 
-cleanup_stage() {
-	rm -rf "$STAGE_DIR" 2>/dev/null || true
+OPENWRT_RELEASE="unknown"
+OPENWRT_MAJOR=0
+
+TRACKED_INSTALL_FILES="
+${BIN_DEST}
+${INIT_DEST}
+${UCI_DEST}
+${TPROXY_DEST}
+${HOTPLUG_DEST}
+${LUCI_MENU_DEST}
+${LUCI_ACL_DEST}
+${LUCI_VIEW_DEST}
+/etc/sysctl.conf
+/etc/config/network
+/etc/config/ucitrack
+"
+
+detect_openwrt_version() {
+	rel=""
+	if [ -r /etc/openwrt_release ]; then
+		rel="$(sed -n "s/^DISTRIB_RELEASE=['\"]*\([^'\"]*\)['\"]*.*/\1/p" /etc/openwrt_release 2>/dev/null | head -n 1)"
+	fi
+	if [ -z "$rel" ] && [ -r /etc/os-release ]; then
+		rel="$(sed -n 's/^VERSION_ID=["'\'']*\([^"'\'']*\)["'\'']*.*/\1/p' /etc/os-release 2>/dev/null | head -n 1)"
+	fi
+	[ -z "$rel" ] && rel="unknown"
+	OPENWRT_RELEASE="$rel"
+
+	case "$rel" in
+		SNAPSHOT*|snapshot*)
+			OPENWRT_MAJOR=99
+			;;
+		[0-9][0-9].*)
+			maj="${rel%%.*}"
+			case "$maj" in
+				''|*[!0-9]*) OPENWRT_MAJOR=0 ;;
+				*) OPENWRT_MAJOR="$maj" ;;
+			esac
+			;;
+		*)
+			if command -v apk >/dev/null 2>&1; then
+				OPENWRT_MAJOR=25
+			else
+				OPENWRT_MAJOR=0
+			fi
+			;;
+	esac
 }
-trap cleanup_stage EXIT INT TERM
+
+create_rollback_snapshot() {
+	mkdir -p "$ROLLBACK_DIR/files" "$ROLLBACK_DIR/present"
+	chmod 700 "$ROLLBACK_DIR"
+
+	idx=0
+	for fpath in $TRACKED_INSTALL_FILES; do
+		[ -n "$fpath" ] || continue
+		idx=$((idx + 1))
+		echo "$fpath" > "${ROLLBACK_DIR}/path_${idx}"
+		if [ -f "$fpath" ]; then
+			cp -p "$fpath" "${ROLLBACK_DIR}/files/${idx}"
+			echo "1" > "${ROLLBACK_DIR}/present/${idx}"
+		else
+			echo "0" > "${ROLLBACK_DIR}/present/${idx}"
+		fi
+	done
+	echo "$idx" > "${ROLLBACK_DIR}/count"
+
+	# Save one-time pristine pre-eshopvpn backups on persistent storage for clean --uninstall restoration
+	mkdir -p "$BACKUP_DIR"
+	chmod 700 "$BACKUP_DIR"
+	if [ -f /etc/sysctl.conf ] && [ ! -f "${BACKUP_DIR}/sysctl.conf.orig" ]; then
+		cp -p /etc/sysctl.conf "${BACKUP_DIR}/sysctl.conf.orig"
+	fi
+	if [ -f /etc/config/network ] && [ ! -f "${BACKUP_DIR}/packet_steering.orig" ] && command -v uci >/dev/null 2>&1; then
+		orig_ps="$(uci -q get network.@globals[0].packet_steering 2>/dev/null || uci -q get network.globals.packet_steering 2>/dev/null || echo "__UNSET__")"
+		echo "$orig_ps" > "${BACKUP_DIR}/packet_steering.orig"
+	fi
+
+	ROLLBACK_ARMED=1
+}
+
+rollback_on_failure() {
+	echo "[eshopvpn] WARN: Installation encountered an error — executing automatic rollback..." >&2
+	if [ -x "$TPROXY_DEST" ]; then
+		"$TPROXY_DEST" stop >/dev/null 2>&1 || true
+	fi
+	if [ -x "$INIT_DEST" ]; then
+		"$INIT_DEST" stop >/dev/null 2>&1 || true
+	fi
+
+	if [ -f "${ROLLBACK_DIR}/count" ]; then
+		cnt="$(cat "${ROLLBACK_DIR}/count" 2>/dev/null || echo 0)"
+		k=1
+		while [ "$k" -le "$cnt" ]; do
+			fpath="$(cat "${ROLLBACK_DIR}/path_${k}" 2>/dev/null || true)"
+			was_present="$(cat "${ROLLBACK_DIR}/present/${k}" 2>/dev/null || echo 0)"
+			if [ -n "$fpath" ]; then
+				if [ "$was_present" = "1" ] && [ -f "${ROLLBACK_DIR}/files/${k}" ]; then
+					mkdir -p "$(dirname "$fpath")" 2>/dev/null || true
+					cp -p "${ROLLBACK_DIR}/files/${k}" "$fpath" 2>/dev/null || true
+				elif [ "$was_present" = "0" ]; then
+					rm -f "$fpath" 2>/dev/null || true
+				fi
+			fi
+			k=$((k + 1))
+		done
+	fi
+
+	if [ ! -x "$INIT_DEST" ]; then
+		rm -f /etc/rc.d/S*eshopvpn /etc/rc.d/K*eshopvpn 2>/dev/null || true
+	fi
+	rmdir "$LUCI_VIEW_DIR" 2>/dev/null || true
+	rm -rf /tmp/luci-indexcache /tmp/luci-indexcache* /tmp/luci-modulecache/ 2>/dev/null || true
+	if [ -x /etc/init.d/rpcd ]; then
+		/etc/init.d/rpcd reload >/dev/null 2>&1 || true
+	fi
+	if [ -x /etc/init.d/uhttpd ]; then
+		/etc/init.d/uhttpd reload >/dev/null 2>&1 || true
+	fi
+	if [ -x "$INIT_DEST" ] && [ -x "$BIN_DEST" ] && [ -f /etc/rc.common ]; then
+		"$INIT_DEST" start >/dev/null 2>&1 || true
+	fi
+	echo "[eshopvpn] Rollback complete: router configuration restored safely." >&2
+}
+
+on_exit_cleanup() {
+	exit_code=$?
+	if [ "$exit_code" -ne 0 ] && [ "$ROLLBACK_ARMED" -eq 1 ] && [ "$INSTALL_COMMITTED" -eq 0 ]; then
+		rollback_on_failure
+	fi
+	rm -rf "$STAGE_DIR" "$ROLLBACK_DIR" 2>/dev/null || true
+}
+trap on_exit_cleanup EXIT INT TERM
 
 print_banner() {
 	cat <<'EOF'
@@ -202,10 +337,22 @@ check_flash_space() {
 	if [ "$effective_free_kb" -lt "$required_kb" ]; then
 		echo "[eshopvpn] ERROR: Insufficient flash space on ${flash_mnt} (${phase_label})!" >&2
 		echo "           Available: ${free_kb} KiB (+${reclaim_kb} KiB reclaimable) | Required: >= ${required_kb} KiB" >&2
-		echo "           Aborting safely so /overlay never fills to 100% or freezes OpenWrt/LuCI." >&2
+		echo "           Aborting safely so /overlay never fills to 100% or corrupts JFFS2/UBIFS." >&2
 		exit 1
 	fi
 	echo "[eshopvpn] Flash space check OK on ${flash_mnt}: ${free_kb} KiB free (required >= ${required_kb} KiB)"
+}
+
+apk_add_with_retry() {
+	attempt=1
+	while [ "$attempt" -le 3 ]; do
+		if apk add "$@"; then
+			return 0
+		fi
+		attempt=$((attempt + 1))
+		[ "$attempt" -le 3 ] && sleep 2
+	done
+	return 1
 }
 
 is_eshopvpn_running() {
@@ -267,6 +414,26 @@ refresh_luci_cache() {
 	fi
 }
 
+restore_backed_up_system_configs() {
+	# Restore pre-eshopvpn /etc/sysctl.conf if backed up
+	if [ -f "${BACKUP_DIR}/sysctl.conf.orig" ]; then
+		cp -p "${BACKUP_DIR}/sysctl.conf.orig" /etc/sysctl.conf 2>/dev/null || true
+		sysctl -e -p /etc/sysctl.conf >/dev/null 2>&1 || true
+	fi
+
+	# Restore pre-eshopvpn packet_steering setting if backed up
+	if [ -f "${BACKUP_DIR}/packet_steering.orig" ] && command -v uci >/dev/null 2>&1; then
+		orig_ps="$(cat "${BACKUP_DIR}/packet_steering.orig" 2>/dev/null || true)"
+		if [ "$orig_ps" = "__UNSET__" ]; then
+			uci -q delete network.@globals[0].packet_steering 2>/dev/null || uci -q delete network.globals.packet_steering 2>/dev/null || true
+		elif [ -n "$orig_ps" ]; then
+			uci -q set "network.@globals[0].packet_steering=${orig_ps}" 2>/dev/null || uci -q set "network.globals.packet_steering=${orig_ps}" 2>/dev/null || true
+		fi
+		uci -q commit network 2>/dev/null || true
+	fi
+	rm -rf "$BACKUP_DIR" 2>/dev/null || true
+}
+
 uninstall_eshopvpn() {
 	print_banner
 	echo "[eshopvpn] Uninstalling eshopvpn..."
@@ -288,8 +455,9 @@ uninstall_eshopvpn() {
 		uci -q commit ucitrack >/dev/null 2>&1 || true
 	fi
 
+	restore_backed_up_system_configs
 	refresh_luci_cache
-	echo "[eshopvpn] Removed binary, service scripts, hotplug hook, ucitrack entry, and LuCI menu. (Nodes preserved in ${CONF_DIR}/data.json)"
+	echo "[eshopvpn] Removed binary, service scripts, hotplug hook, ucitrack entry, and LuCI menu, and restored system configs. (Nodes preserved in ${CONF_DIR}/data.json)"
 	exit 0
 }
 
@@ -303,11 +471,12 @@ if [ "${1:-}" = "--uninstall" ] || [ "${1:-}" = "uninstall" ]; then
 fi
 
 print_banner
+detect_openwrt_version
 
 ARCH="$(detect_arch || true)"
 case "$ARCH" in
 	arm64|armv7|mipsle|mips|amd64)
-		echo "[eshopvpn] Detected router architecture: ${ARCH} (uname -m: $(uname -m))"
+		echo "[eshopvpn] Detected OpenWrt ${OPENWRT_RELEASE} | Architecture: ${ARCH} (uname -m: $(uname -m))"
 		;;
 	*)
 		echo "[eshopvpn] ERROR: Unsupported router architecture ($(uname -m))." >&2
@@ -317,14 +486,21 @@ case "$ARCH" in
 esac
 
 # 0. Pre-install /overlay flash space check BEFORE installing packages or writing binaries
+# Note: On OpenWrt 25.12+, xray-core v26.x uncompressed is ~31 MiB (+ ~2.5 MiB ip-full/libbpf + ~7.5 MiB eshopvpn + 4 MiB JFFS2 GC reserve = ~45 MiB).
 PREFLIGHT_REQ_KB="$MIN_OVERLAY_FREE_KB"
 if ! command -v xray >/dev/null 2>&1 && [ ! -x /usr/bin/xray ]; then
-	# xray-core is not yet installed; ensure enough space for both xray-core and eshopvpn unless overridden
 	if [ -z "${ESHOPVPN_MIN_FREE_KB:-}" ]; then
-		PREFLIGHT_REQ_KB=18432
+		if [ "$OPENWRT_MAJOR" -ge 25 ] || command -v apk >/dev/null 2>&1; then
+			PREFLIGHT_REQ_KB=46080
+		else
+			PREFLIGHT_REQ_KB=24576
+		fi
 	fi
 fi
 check_flash_space "$PREFLIGHT_REQ_KB" "pre-install check"
+
+# Create pre-modification configuration backup & arm automatic rollback trap
+create_rollback_snapshot
 
 # 1. Auto-detect OpenWrt package manager (`apk` on OpenWrt 25+ vs `opkg` on 22.03-24.10)
 REQ_PKGS="xray-core kmod-nft-tproxy kmod-nft-socket ip-full ca-bundle"
@@ -332,12 +508,12 @@ OPT_KMODS="kmod-nft-fib"
 PKG_MGR=""
 if command -v apk >/dev/null 2>&1; then
 	PKG_MGR="apk"
-	echo "[eshopvpn] Detected OpenWrt 25+ 'apk' package manager — installing dependencies..."
+	echo "[eshopvpn] Detected OpenWrt 25+ 'apk' package manager (release: ${OPENWRT_RELEASE}) — installing dependencies..."
 	apk update || echo "[eshopvpn] WARN: apk update reported warnings; continuing..."
-	if ! apk add $REQ_PKGS; then
+	if ! apk_add_with_retry $REQ_PKGS; then
 		echo "[eshopvpn] WARN: batch 'apk add' failed; retrying required packages individually..."
 		for pkg in $REQ_PKGS; do
-			apk add "$pkg" || echo "[eshopvpn] WARN: 'apk add ${pkg}' did not succeed (checking runtime availability next)..."
+			apk_add_with_retry "$pkg" || echo "[eshopvpn] WARN: 'apk add ${pkg}' did not succeed (checking runtime availability next)..."
 		done
 	fi
 	for opt_pkg in $OPT_KMODS; do
@@ -345,7 +521,7 @@ if command -v apk >/dev/null 2>&1; then
 	done
 elif command -v opkg >/dev/null 2>&1; then
 	PKG_MGR="opkg"
-	echo "[eshopvpn] Detected OpenWrt 'opkg' package manager — installing dependencies..."
+	echo "[eshopvpn] Detected OpenWrt 'opkg' package manager (release: ${OPENWRT_RELEASE}) — installing dependencies..."
 	opkg update || echo "[eshopvpn] WARN: opkg update reported warnings; continuing..."
 	if ! opkg install $REQ_PKGS; then
 		echo "[eshopvpn] WARN: batch 'opkg install' failed; retrying required packages individually..."
@@ -395,7 +571,7 @@ if command -v modprobe >/dev/null 2>&1 && modprobe tcp_bbr >/dev/null 2>&1; then
 		else
 			echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
 		fi
-		sysctl -p >/dev/null 2>&1 || true
+		sysctl -e -p /etc/sysctl.conf >/dev/null 2>&1 || sysctl -p >/dev/null 2>&1 || true
 		sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1 || true
 		sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
 		active_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true)"
@@ -405,7 +581,8 @@ if command -v modprobe >/dev/null 2>&1 && modprobe tcp_bbr >/dev/null 2>&1; then
 	fi
 fi
 
-# 3. Multi-Core Packet Steering (opt-in on OpenWrt 25+ where kernel IRQ affinity is pre-tuned)
+# 3. Multi-Core Packet Steering (strictly skipped by default on OpenWrt 25+ where packet-steering.uc on Kernel 6.12
+# can cause NIC TX queue lockups on MediaTek Filogic / DSA routers; preserved on 22.03-24.10 when unset)
 CPU_CORES="1"
 if [ -r /proc/cpuinfo ]; then
 	detected_cores="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
@@ -414,11 +591,19 @@ if [ -r /proc/cpuinfo ]; then
 	fi
 fi
 if [ "$CPU_CORES" -gt 1 ] 2>/dev/null && command -v uci >/dev/null 2>&1; then
-	if [ "$PKG_MGR" != "apk" ] || [ "${ESHOPVPN_ENABLE_PACKET_STEERING:-0}" = "1" ]; then
-		uci -q get network.globals >/dev/null 2>&1 || uci -q set network.globals='globals' || true
-		if uci -q set network.globals.packet_steering='1' && uci -q commit network; then
-			/etc/init.d/packet_steering restart 2>/dev/null || true
-			echo "[eshopvpn] Enabled Packet Steering across ${CPU_CORES} CPU cores"
+	if { [ "$OPENWRT_MAJOR" -lt 25 ] && [ "$PKG_MGR" != "apk" ]; } || [ "${ESHOPVPN_ENABLE_PACKET_STEERING:-0}" = "1" ]; then
+		existing_ps="$(uci -q get network.@globals[0].packet_steering 2>/dev/null || uci -q get network.globals.packet_steering 2>/dev/null || true)"
+		if [ -z "$existing_ps" ] || [ "${ESHOPVPN_ENABLE_PACKET_STEERING:-0}" = "1" ]; then
+			if uci -q get network.@globals[0] >/dev/null 2>&1; then
+				uci -q set network.@globals[0].packet_steering='1' || true
+			else
+				uci -q set network.globals='globals' || true
+				uci -q set network.globals.packet_steering='1' || true
+			fi
+			if uci -q commit network; then
+				/etc/init.d/packet_steering restart 2>/dev/null || true
+				echo "[eshopvpn] Enabled Packet Steering across ${CPU_CORES} CPU cores"
+			fi
 		fi
 	fi
 fi
@@ -509,7 +694,7 @@ sh -n "$STAGED_HOTPLUG"
 validate_json_file "$STAGED_MENU"
 validate_json_file "$STAGED_ACL"
 
-# Verify exact binary size + safety headroom fits on /overlay after package installation
+# Verify exact binary size + 4 MiB JFFS2 GC safety headroom fits on /overlay after package installation
 BIN_SIZE_KB="$(du -k "$STAGED_BIN" 2>/dev/null | awk '{print $1}')"
 case "$BIN_SIZE_KB" in
 	''|*[!0-9]*) BIN_SIZE_KB=8192 ;;
@@ -583,7 +768,6 @@ cp "$STAGED_VIEW" "${LUCI_VIEW_DEST}.tmp"
 chmod 0644 "${LUCI_VIEW_DEST}.tmp"
 mv "${LUCI_VIEW_DEST}.tmp" "$LUCI_VIEW_DEST"
 
-cleanup_stage
 refresh_luci_cache
 echo "[eshopvpn] Installed LuCI menu   -> Services -> eshopvpn"
 
@@ -627,6 +811,8 @@ if [ -f /etc/rc.common ]; then
 	fi
 fi
 
+INSTALL_COMMITTED=1
+
 LAN_IP="192.168.1.1"
 if command -v uci >/dev/null 2>&1; then
 	uci_ip="$(uci -q get network.lan.ipaddr 2>/dev/null | cut -d'/' -f1 || true)"
@@ -634,7 +820,7 @@ if command -v uci >/dev/null 2>&1; then
 fi
 
 echo "============================================================"
-echo "  eshopvpn installed successfully!"
+echo "  eshopvpn installed successfully! (OpenWrt ${OPENWRT_RELEASE})"
 echo "  Web Panel : http://${LAN_IP}:${ACTIVE_PORT}"
 echo "  LuCI Menu : http://${LAN_IP}/cgi-bin/luci/admin/services/eshopvpn"
 echo "  Port File : ${PORT_FILE} (Active Port: ${ACTIVE_PORT})"
