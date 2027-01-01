@@ -211,11 +211,6 @@ collect_wan_ifaces() {
 }
 
 load_kmods() {
-	if command -v kmodloader >/dev/null 2>&1; then
-		if [ ! -d /sys/module/nft_tproxy ] || [ ! -d /sys/module/nft_socket ]; then
-			kmodloader >/dev/null 2>&1 || true
-		fi
-	fi
 	if command -v modprobe >/dev/null 2>&1; then
 		modprobe nft_tproxy >/dev/null 2>&1 || true
 		modprobe nft_socket >/dev/null 2>&1 || true
@@ -225,6 +220,9 @@ load_kmods() {
 		modprobe nft_fib_ipv6 >/dev/null 2>&1 || true
 		modprobe nft_reject >/dev/null 2>&1 || true
 		modprobe nft_reject_inet >/dev/null 2>&1 || true
+	fi
+	if { [ ! -d /sys/module/nft_tproxy ] || [ ! -d /sys/module/nft_socket ]; } && command -v kmodloader >/dev/null 2>&1; then
+		kmodloader >/dev/null 2>&1 || true
 	fi
 }
 

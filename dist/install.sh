@@ -534,55 +534,58 @@ elif command -v opkg >/dev/null 2>&1; then
 	done
 fi
 
-# Immediately load nftables TProxy, Socket & FIB kernel modules so nft never hits missing module errors
-if command -v kmodloader >/dev/null 2>&1; then
-	kmodloader >/dev/null 2>&1 || true
-fi
+# Immediately load nftables TProxy, Socket & FIB kernel modules via targeted modprobe
+# (Avoids bare global `kmodloader` rescans on OpenWrt 25+ / mediatek/filogic unless modprobe is absent)
 if command -v modprobe >/dev/null 2>&1; then
 	modprobe nft_tproxy >/dev/null 2>&1 || true
 	modprobe nft_socket >/dev/null 2>&1 || true
 	modprobe nft_fib >/dev/null 2>&1 || true
 	modprobe nft_fib_inet >/dev/null 2>&1 || true
 fi
+if { [ ! -d /sys/module/nft_tproxy ] || [ ! -d /sys/module/nft_socket ]; } && command -v kmodloader >/dev/null 2>&1; then
+	kmodloader >/dev/null 2>&1 || true
+fi
 
 # Strictly verify mandatory runtime dependencies (`xray`, `nft`, `ip` + `ip rule`)
 verify_mandatory_deps
 
 # 2. Best-Effort High-Speed TCP BBR Congestion Control Optimization
-if [ "$PKG_MGR" = "apk" ]; then
-	apk add kmod-tcp-bbr >/dev/null 2>&1 || true
-elif [ "$PKG_MGR" = "opkg" ]; then
-	opkg install kmod-tcp-bbr >/dev/null 2>&1 || true
-fi
-if command -v kmodloader >/dev/null 2>&1; then
-	kmodloader >/dev/null 2>&1 || true
-fi
-if command -v modprobe >/dev/null 2>&1 && modprobe tcp_bbr >/dev/null 2>&1; then
-	if [ ! -r /proc/sys/net/ipv4/tcp_available_congestion_control ] || \
-	   grep -qw "bbr" /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
-		touch /etc/sysctl.conf
-		if grep -q "^[[:space:]]*net\.core\.default_qdisc[[:space:]]*=" /etc/sysctl.conf 2>/dev/null; then
-			sed -i 's/^[[:space:]]*net\.core\.default_qdisc[[:space:]]*=.*/net.core.default_qdisc=fq_codel/' /etc/sysctl.conf 2>/dev/null || true
-		else
-			echo "net.core.default_qdisc=fq_codel" >> /etc/sysctl.conf
-		fi
-		if grep -q "^[[:space:]]*net\.ipv4\.tcp_congestion_control[[:space:]]*=" /etc/sysctl.conf 2>/dev/null; then
-			sed -i 's/^[[:space:]]*net\.ipv4\.tcp_congestion_control[[:space:]]*=.*/net.ipv4.tcp_congestion_control=bbr/' /etc/sysctl.conf 2>/dev/null || true
-		else
-			echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
-		fi
-		sysctl -e -p /etc/sysctl.conf >/dev/null 2>&1 || sysctl -p >/dev/null 2>&1 || true
-		sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1 || true
-		sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
-		active_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true)"
-		if [ "$active_cc" = "bbr" ]; then
-			echo "[eshopvpn] Enabled TCP BBR congestion control (fq_codel + bbr)"
+# On OpenWrt 25+ (Kernel 6.12+, where fq_codel is already the default qdisc), skip automatic kmod-tcp-bbr
+# and live /etc/sysctl.conf mutation by default to avoid disrupting active SSH/LuCI sessions on targets like
+# mediatek/filogic (BPI-R3/MT7986/MT7981); set ESHOPVPN_ENABLE_BBR=1 to opt in on OpenWrt 25+.
+if { [ "$OPENWRT_MAJOR" -lt 25 ] && [ "$PKG_MGR" != "apk" ]; } || [ "${ESHOPVPN_ENABLE_BBR:-0}" = "1" ]; then
+	if [ "$PKG_MGR" = "apk" ]; then
+		apk add kmod-tcp-bbr >/dev/null 2>&1 || true
+	elif [ "$PKG_MGR" = "opkg" ]; then
+		opkg install kmod-tcp-bbr >/dev/null 2>&1 || true
+	fi
+	if command -v modprobe >/dev/null 2>&1 && modprobe tcp_bbr >/dev/null 2>&1; then
+		if [ ! -r /proc/sys/net/ipv4/tcp_available_congestion_control ] || \
+		   grep -qw "bbr" /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+			touch /etc/sysctl.conf
+			if grep -q "^[[:space:]]*net\.core\.default_qdisc[[:space:]]*=" /etc/sysctl.conf 2>/dev/null; then
+				sed -i 's/^[[:space:]]*net\.core\.default_qdisc[[:space:]]*=.*/net.core.default_qdisc=fq_codel/' /etc/sysctl.conf 2>/dev/null || true
+			else
+				echo "net.core.default_qdisc=fq_codel" >> /etc/sysctl.conf
+			fi
+			if grep -q "^[[:space:]]*net\.ipv4\.tcp_congestion_control[[:space:]]*=" /etc/sysctl.conf 2>/dev/null; then
+				sed -i 's/^[[:space:]]*net\.ipv4\.tcp_congestion_control[[:space:]]*=.*/net.ipv4.tcp_congestion_control=bbr/' /etc/sysctl.conf 2>/dev/null || true
+			else
+				echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
+			fi
+			sysctl -e -p /etc/sysctl.conf >/dev/null 2>&1 || sysctl -p >/dev/null 2>&1 || true
+			sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1 || true
+			sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+			active_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true)"
+			if [ "$active_cc" = "bbr" ]; then
+				echo "[eshopvpn] Enabled TCP BBR congestion control (fq_codel + bbr)"
+			fi
 		fi
 	fi
 fi
 
 # 3. Multi-Core Packet Steering (strictly skipped by default on OpenWrt 25+ where packet-steering.uc on Kernel 6.12
-# can cause NIC TX queue lockups on MediaTek Filogic / DSA routers; preserved on 22.03-24.10 when unset)
+# can cause NIC TX queue lockups on MediaTek Filogic / DSA routers such as BPI-R3; preserved on 22.03-24.10 when unset)
 CPU_CORES="1"
 if [ -r /proc/cpuinfo ]; then
 	detected_cores="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
@@ -603,6 +606,20 @@ if [ "$CPU_CORES" -gt 1 ] 2>/dev/null && command -v uci >/dev/null 2>&1; then
 			if uci -q commit network; then
 				/etc/init.d/packet_steering restart 2>/dev/null || true
 				echo "[eshopvpn] Enabled Packet Steering across ${CPU_CORES} CPU cores"
+			fi
+		fi
+	elif [ "$OPENWRT_MAJOR" -ge 25 ] || [ "$PKG_MGR" = "apk" ]; then
+		# Advisory check for MediaTek Filogic (e.g. Banana Pi BPI-R3, MT7986/MT7981) on OpenWrt 25.12 (Kernel 6.12)
+		if [ -r /etc/openwrt_release ] && grep -qi "mediatek/filogic" /etc/openwrt_release 2>/dev/null; then
+			cur_ps="$(uci -q get network.@globals[0].packet_steering 2>/dev/null || uci -q get network.globals.packet_steering 2>/dev/null || true)"
+			if [ "$cur_ps" = "1" ]; then
+				echo "[eshopvpn] WARN: mediatek/filogic + OpenWrt ${OPENWRT_RELEASE} detected with packet_steering='1'." >&2
+				echo "           If LuCI/SSH stalls, disable it: uci set network.@globals[0].packet_steering='0' && uci commit network && /etc/init.d/packet_steering restart" >&2
+			fi
+			cur_hw_offload="$(uci -q get firewall.@defaults[0].flow_offloading_hw 2>/dev/null || true)"
+			if [ "$cur_hw_offload" = "1" ]; then
+				echo "[eshopvpn] WARN: Hardware Flow Offloading (flow_offloading_hw='1') is enabled on mediatek/filogic." >&2
+				echo "           Hardware offloading conflicts with nftables TProxy and can trigger mtk_soc_eth hangs; disable it in Network -> Firewall." >&2
 			fi
 		fi
 	fi
