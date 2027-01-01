@@ -55,6 +55,7 @@ ${LUCI_ACL_DEST}
 ${LUCI_VIEW_DEST}
 /etc/sysctl.conf
 /etc/config/network
+/etc/config/firewall
 /etc/config/ucitrack
 "
 
@@ -117,6 +118,10 @@ create_rollback_snapshot() {
 	if [ -f /etc/config/network ] && [ ! -f "${BACKUP_DIR}/packet_steering.orig" ] && command -v uci >/dev/null 2>&1; then
 		orig_ps="$(uci -q get network.@globals[0].packet_steering 2>/dev/null || uci -q get network.globals.packet_steering 2>/dev/null || echo "__UNSET__")"
 		echo "$orig_ps" > "${BACKUP_DIR}/packet_steering.orig"
+	fi
+	if [ -f /etc/config/firewall ] && [ ! -f "${BACKUP_DIR}/flow_offloading_hw.orig" ] && command -v uci >/dev/null 2>&1; then
+		orig_hw="$(uci -q get firewall.@defaults[0].flow_offloading_hw 2>/dev/null || echo "__UNSET__")"
+		echo "$orig_hw" > "${BACKUP_DIR}/flow_offloading_hw.orig"
 	fi
 
 	ROLLBACK_ARMED=1
@@ -430,6 +435,19 @@ restore_backed_up_system_configs() {
 			uci -q set "network.@globals[0].packet_steering=${orig_ps}" 2>/dev/null || uci -q set "network.globals.packet_steering=${orig_ps}" 2>/dev/null || true
 		fi
 		uci -q commit network 2>/dev/null || true
+		/etc/init.d/packet_steering restart >/dev/null 2>&1 || true
+	fi
+
+	# Restore pre-eshopvpn flow_offloading_hw setting if backed up
+	if [ -f "${BACKUP_DIR}/flow_offloading_hw.orig" ] && command -v uci >/dev/null 2>&1; then
+		orig_hw="$(cat "${BACKUP_DIR}/flow_offloading_hw.orig" 2>/dev/null || true)"
+		if [ "$orig_hw" = "__UNSET__" ]; then
+			uci -q delete firewall.@defaults[0].flow_offloading_hw 2>/dev/null || true
+		elif [ -n "$orig_hw" ]; then
+			uci -q set "firewall.@defaults[0].flow_offloading_hw=${orig_hw}" 2>/dev/null || true
+		fi
+		uci -q commit firewall 2>/dev/null || true
+		/etc/init.d/firewall reload >/dev/null 2>&1 || true
 	fi
 	rm -rf "$BACKUP_DIR" 2>/dev/null || true
 }
@@ -593,35 +611,40 @@ if [ -r /proc/cpuinfo ]; then
 		CPU_CORES="$detected_cores"
 	fi
 fi
-if [ "$CPU_CORES" -gt 1 ] 2>/dev/null && command -v uci >/dev/null 2>&1; then
+if command -v uci >/dev/null 2>&1; then
 	if { [ "$OPENWRT_MAJOR" -lt 25 ] && [ "$PKG_MGR" != "apk" ]; } || [ "${ESHOPVPN_ENABLE_PACKET_STEERING:-0}" = "1" ]; then
-		existing_ps="$(uci -q get network.@globals[0].packet_steering 2>/dev/null || uci -q get network.globals.packet_steering 2>/dev/null || true)"
-		if [ -z "$existing_ps" ] || [ "${ESHOPVPN_ENABLE_PACKET_STEERING:-0}" = "1" ]; then
-			if uci -q get network.@globals[0] >/dev/null 2>&1; then
-				uci -q set network.@globals[0].packet_steering='1' || true
-			else
-				uci -q set network.globals='globals' || true
-				uci -q set network.globals.packet_steering='1' || true
-			fi
-			if uci -q commit network; then
-				/etc/init.d/packet_steering restart 2>/dev/null || true
-				echo "[eshopvpn] Enabled Packet Steering across ${CPU_CORES} CPU cores"
+		if [ "$CPU_CORES" -gt 1 ] 2>/dev/null; then
+			existing_ps="$(uci -q get network.@globals[0].packet_steering 2>/dev/null || uci -q get network.globals.packet_steering 2>/dev/null || true)"
+			if [ -z "$existing_ps" ] || [ "${ESHOPVPN_ENABLE_PACKET_STEERING:-0}" = "1" ]; then
+				if uci -q get network.@globals[0] >/dev/null 2>&1; then
+					uci -q set network.@globals[0].packet_steering='1' || true
+				else
+					uci -q set network.globals='globals' || true
+					uci -q set network.globals.packet_steering='1' || true
+				fi
+				if uci -q commit network; then
+					/etc/init.d/packet_steering restart 2>/dev/null || true
+					echo "[eshopvpn] Enabled Packet Steering across ${CPU_CORES} CPU cores"
+				fi
 			fi
 		fi
 	elif [ "$OPENWRT_MAJOR" -ge 25 ] || [ "$PKG_MGR" = "apk" ]; then
-		# Advisory check for MediaTek Filogic (e.g. Banana Pi BPI-R3, MT7986/MT7981) on OpenWrt 25.12 (Kernel 6.12)
-		if [ -r /etc/openwrt_release ] && grep -qi "mediatek/filogic" /etc/openwrt_release 2>/dev/null; then
-			cur_ps="$(uci -q get network.@globals[0].packet_steering 2>/dev/null || uci -q get network.globals.packet_steering 2>/dev/null || true)"
-			if [ "$cur_ps" = "1" ]; then
-				echo "[eshopvpn] WARN: mediatek/filogic + OpenWrt ${OPENWRT_RELEASE} detected with packet_steering='1'." >&2
-				echo "           If LuCI/SSH stalls, disable it: uci set network.@globals[0].packet_steering='0' && uci commit network && /etc/init.d/packet_steering restart" >&2
-			fi
-			cur_hw_offload="$(uci -q get firewall.@defaults[0].flow_offloading_hw 2>/dev/null || true)"
-			if [ "$cur_hw_offload" = "1" ]; then
-				echo "[eshopvpn] WARN: Hardware Flow Offloading (flow_offloading_hw='1') is enabled on mediatek/filogic." >&2
-				echo "           Hardware offloading conflicts with nftables TProxy and can trigger mtk_soc_eth hangs; disable it in Network -> Firewall." >&2
-			fi
+		# OpenWrt 25+ (Kernel 6.12+, e.g. Banana Pi BPI-R3 / mediatek/filogic):
+		# Explicitly disable packet_steering and hardware flow offloading to prevent NIC TX queue hangs
+		# (mtk_soc_eth) and nftables TProxy bypass/conflicts. Original values are backed up in ${BACKUP_DIR}.
+		if uci -q get network.@globals[0] >/dev/null 2>&1; then
+			uci -q set network.@globals[0].packet_steering='0' || true
+		elif uci -q get network.globals >/dev/null 2>&1; then
+			uci -q set network.globals.packet_steering='0' || true
 		fi
+		if uci -q get firewall.@defaults[0] >/dev/null 2>&1; then
+			uci -q set firewall.@defaults[0].flow_offloading_hw='0' || true
+		fi
+		uci -q commit network 2>/dev/null || true
+		uci -q commit firewall 2>/dev/null || true
+		/etc/init.d/packet_steering restart >/dev/null 2>&1 || true
+		/etc/init.d/firewall reload >/dev/null 2>&1 || true
+		echo "[eshopvpn] OpenWrt ${OPENWRT_RELEASE} safeguard: disabled packet_steering & hardware flow offloading"
 	fi
 fi
 
